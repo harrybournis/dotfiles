@@ -1,3 +1,4 @@
+;; -*- lexical-binding: t; -*-
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Filename:      $HOME/.emacs.d/init.el
 ;; Time-stamp:    <2017-09-22 13:12:00 karl.voit>
@@ -100,6 +101,7 @@
               )))))
 
     (with-temp-file output-file
+      (insert ";; -*- lexical-binding: t; -*-\n")
       (insert ";; ============================================================\n")
       (insert ";; Don't edit this file, edit config.org' instead ...\n")
       (insert ";; ============================================================\n\n")

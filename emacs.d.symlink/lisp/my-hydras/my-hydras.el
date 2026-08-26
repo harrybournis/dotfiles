@@ -1,3 +1,4 @@
+;; -*- lexical-binding: t; -*-
 ;;; my-hydras.el --- Custom
 ;;; Commentary:
 ;;; Code:

@@ -1,3 +1,4 @@
+;; -*- lexical-binding: t; -*-
 ;;; org-collector --- collect properties into tables
 
 ;; Copyright (C) 2008-2014 Free Software Foundation, Inc.

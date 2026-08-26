@@ -1,3 +1,5 @@
+;; -*- lexical-binding: t; -*-
+
 ;; (setenv "WORK" "t")
 
 (defconst IS-MAC     (eq system-type 'darwin))

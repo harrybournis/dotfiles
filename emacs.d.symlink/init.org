@@ -3136,7 +3136,7 @@ Just a simple function for when I want the current time stamp inside an org file
         major-mode)))
 
   (defun hbournis/call-interactively-generic-func (map)
-    (if-let ((result (gethash (hbournis/get-generic-lookup-mode) map)))
+    (if-let* ((result (gethash (hbournis/get-generic-lookup-mode) map)))
         (call-interactively result)))
 
   (defun hbournis/generic-run-test-at-point ()
