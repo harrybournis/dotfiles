@@ -214,6 +214,7 @@ The long lost Emacs string manipulation [[https://github.com/magnars/s.el][libra
                s-chop-prefix
                s-chop-suffix
                s-replace-all
+               s-last-index-of
                s-starts-with?
                s-suffix?))
 #+end_src
@@ -489,6 +490,12 @@ aggregate tables
        " ┄┄┄┄┄ " "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄")
      org-agenda-current-time-string "◀── now ─────────────────────────────────────────────────"))
 #+end_src
+***** NOT_WORK org-anki
+#+begin_src emacs-lisp
+  (use-package anki-editor
+    :straight (:repo "anki-editor/anki-editor")
+    :commands (anki-editor-ui))
+#+end_src
 **** Org custom functions
 #+BEGIN_SRC emacs-lisp
   ;; display week numbers in org calendar
@@ -576,6 +583,7 @@ aggregate tables
           ("b" "Book" entry
            (file+headline hbournis/org-book-file ,(format "%s" (format-time-string "%Y")))
            (file "~/.emacs.d/org-templates/book.orgtemplate") :prepend t)
+          ("a" "Anki Card" entry (file buffer-name) "* %(ocv/prmt \"Front\" 'front)\n:PROPERTIES:\n:ANKI_NOTE_TYPE: Basic (and reversed card)\n:END:\n%(ocv/prmt \"Back\" 'back)\n" :immediate-finish t)
           ("w" "Work Note" entry
            (file+olp+datetree hbournis/org-work-file "Notes")
            "** %U - %?")))
@@ -1063,6 +1071,7 @@ Improvement on evil-leader. Specify mutliple leaders.
 
     (general-create-definer extra-tools-alternate-leader :keymaps 'extra-tools-alternate-prefix-map)
     (extra-tools-alternate-leader
+      "a"   'anki-editor-ui
       "lv"  'org-cliplink
       "lp"  'hbournis/insert-url-as-org-link
       "ll"  'hbournis/org-make-word-link-from-clipboard
@@ -1705,19 +1714,6 @@ Improved dired and ranger [[https://github.com/alexluigit/dirvish][replacement]]
           dumb-jump-aggressive nil
           dumb-jump-selector 'popup))
 #+end_src
-*** zoxide
-#+begin_src emacs-lisp
-  (use-package zoxide
-    :straight t
-    :init
-    (evil-define-key 'normal 'global
-      "gz"   'dired-jump-with-zoxide)
-    :commands (zoxide-open-with))
-
-  (defun dired-jump-with-zoxide (&optional other-window)
-    (interactive "P")
-    (zoxide-open-with nil (lambda (file) (dired-jump other-window file)) t))
-#+end_src
 *** hydra
 #+BEGIN_SRC emacs-lisp
   (use-package hydra
@@ -1905,6 +1901,18 @@ see logs easily
     :straight t
     :general (:keymaps 'copilot-completion-map "<backtab>" 'copilot-accept-completion)
     :config (setq copilot-version "1.282.0"))
+#+end_src
+*** DISABLED agent-shell
+#+begin_src emacs-lisp
+  (use-package agent-shell
+      :straight t
+      :demand t
+      :config
+      (setq agent-shell-mistral-authentication
+      (agent-shell-mistral-make-authentication
+       :api-key (lambda ()
+	          (string-trim
+		   (shell-command-to-string "source ~/.vibe/.env; echo $MISTRAL_API_KEY"))))))
 #+end_src
 *** fireplace
 #+begin_src emacs-lisp
