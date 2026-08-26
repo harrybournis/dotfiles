@@ -49,3 +49,4 @@ tree-sitter/
 places
 eln-cache/
 session*
+/agent/
