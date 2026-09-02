@@ -190,7 +190,7 @@ Variables are set here that are used in the configuration below
               (other-window 1)
               (split-window-below)))
           (other-window 1)))
-    (vterm))
+    (ghostel))
 #+END_SRC
 * Packages
 ** Common
@@ -821,7 +821,6 @@ mode only when it is needed.
             (term term ansi-term multi-term)
             vdiff
             vc-annotate
-            vterm
             xref))
     :config
     (evil-collection-init))
@@ -1873,12 +1872,15 @@ see logs easily
     (eat-eshell-mode))
 #+end_src
 
-*** UNIX_ONLY vterm
+*** UNIX_ONLY ghostel
 #+begin_src emacs-lisp
-  (use-package vterm
+  (use-package ghostel
     :straight t
-    :commands (vterm vterm-other-window)
-    :custom (vterm-kill-buffer-on-exit t))
+    :config
+    (use-package evil-ghostel
+      :straight t
+      :after (ghostel evil)
+      :hook (ghostel-mode . evil-ghostel-mode)))
 #+end_src
 *** gptel
 #+begin_src emacs-lisp
