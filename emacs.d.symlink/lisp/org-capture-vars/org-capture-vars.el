@@ -1,3 +1,4 @@
+;;  -*- lexical-binding: t; -*-
 ;;; org-capture-vars.el --- User-defined capture variables and prompts for Org
 ;;
 ;; Filename: org-capture-vars.el
