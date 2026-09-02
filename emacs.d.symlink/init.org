@@ -1965,8 +1965,8 @@ see logs easily
   ;; (add-to-list 'load-path "lisp/emacs-pets")
 
   (use-package emacs-pets
-    :straight (:host github :repo "harrybournis/emacs-pets" :files ("*.el" "*.txt"))
-    ;; :straight (:local-repo "~/.emacs.d/lisp/emacs-pets" :files ("*.el" "*.txt"))
+    :straight (:host github :repo "harrybournis/emacs-pets" :files ("*.el" "pets/*/*"))
+    ;; :straight (:local-repo "~/.emacs.d/lisp/emacs-pets" :files ("*.el" "pets/*/*"))
     :hook (custom-mode-line-mode . emacs-pets-mode))
 #+end_src
 ** Programming Language Specific
@@ -2331,8 +2331,11 @@ Customized for jest [[https://github.com/scottaj/mocha.el/issues/3#issuecomment-
 #+END_SRC
 **** project-rails
 #+begin_src emacs-lisp
+  ;; (add-to-list 'load-path "~/.emacs.d/lisp/project-rails/")
+  ;; (require 'project-rails)
   (use-package project-rails
     :straight t
+    ;; :straight (:local-repo "~/.emacs.d/lisp/project-rails")
     :hook ((ruby-ts-mode inf-ruby-mode project-rails-server-mode) . project-rails-mode))
 #+end_src
 **** UNIX_ONLY rspec-mode
