@@ -23,10 +23,11 @@ alias lazy="lazydocker"
 # ruby
 alias railskill="cat tmp/pids/server.pid | xargs -n1 -J pid kill -9 pid"
 alias rspec="bundle exec rspec"
+alias rials="rails"
 
 # in docker
 alias docker-stats="docker ps -q | xargs docker stats --no-stream"
-alias dockerc="docker-compose"
+alias dockerc="docker compose"
 
 if [ $INSIDE_EMACS ]; then
     function emacsfindfile(){
