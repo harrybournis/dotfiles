@@ -102,6 +102,7 @@ Variables are set here that are used in the configuration below
   ;; always indent with spaces and 2 spaces
   (setq-default indent-tabs-mode  nil
                 default-tab-width 2
+                eldoc-idle-dealy 0.8
                 c-default-style "linux"
                 c-basic-offset 2
                 fill-column 80
@@ -1086,7 +1087,7 @@ Improvement on evil-leader. Specify mutliple leaders.
       "rf"  'eglot-format-buffer
       "rb"  'ruby-toggle-block
       "rr"  'project-rails-goto-routes
-      "rt"  'project-rails-find-current-spec
+      "rt"  'project-rails-find-current-app-or-test
       ))
 #+END_SRC
 *** magit
@@ -1278,7 +1279,8 @@ Spell checking. Needs the aspell program installed.
     :commands (consult-ripgrep consult-buffer consult-buffer-other-window)
     :config
     (setq consult-preview-key nil
-          consult-buffer-sources '(consult-source-recent-file consult-source-buffer consult-source-bookmark))
+          consult-buffer-sources '(consult-source-buffer consult-source-bookmark)
+          consult-project-buffer-sources '(consult-source-project-buffer consult-source-project-recent-file))
 
     (consult-customize
      consult-buffer :group nil)
@@ -1396,7 +1398,14 @@ Spell checking. Needs the aspell program installed.
     :custom
     (eglot-events-buffer-config '(:size 0 :format full)) ; performance improvement
     (eglot-code-action-indicator "*")
-    :commands eglot eglot-ensure)
+    :commands eglot eglot-ensure
+    :config
+    (setq-default eglot-workspace-configuration
+                  '(:yaml (:format (:enable t)
+                                   :validate t
+                                   :hover t
+                                   :completion t
+                                   :schemaStore (:enable t)))))
 
   ;; (use-package eglot-booster
   ;;   :straight '(:type git :host github :repo "jdtsmith/eglot-booster")
