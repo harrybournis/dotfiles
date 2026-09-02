@@ -2131,11 +2131,10 @@ Some guides:
 
 **** js-mode
 #+begin_src emacs-lisp
-  (use-package js2-mode
+  (use-package js
     :straight t
     :mode (("\\.js[mx]?\\'" . js-ts-mode))
     :hook
-    (js-ts-mode . js2-mode)
     (js-ts-mode . display-line-numbers-mode)
     (js-ts-mode . flymake-mode)
     (js-ts-mode . eglot-ensure)
