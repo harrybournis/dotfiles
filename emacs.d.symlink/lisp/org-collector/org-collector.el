@@ -1,5 +1,4 @@
-;; -*- lexical-binding: t; -*-
-;;; org-collector --- collect properties into tables
+;;; org-collector --- collect properties into tables -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2008-2014 Free Software Foundation, Inc.
 
@@ -124,7 +123,7 @@ preceeding the dblock, then update the contents of the dblock."
 	    (colnames (plist-get params :colnames))
 	    (defaultval (plist-get params :defaultval))
 	    (content-lines (org-split-string (plist-get params :content) "\n"))
-	    id table line pos)
+	    id table line pos idpos stringformat)
 	(save-excursion
 	  (when (setq id (plist-get params :id))
 	    (cond ((not id) nil)
@@ -178,10 +177,11 @@ variables and values specified in props"
   (interactive)
   ;; collect the properties from every header
   (let* ((header-props
-	  (let ((org-trust-scanner-tags t) alst)
+	  (let ((org-trust-scanner-tags t))
 	    (org-map-entries
-	     (quote (cons (cons "ITEM" (org-get-heading t))
-			  (org-propview-get-with-inherited inherit)))
+	     (lambda ()
+	       (cons (cons "ITEM" (org-get-heading t))
+		     (org-propview-get-with-inherited inherit)))
 	     match scope)))
 	 ;; read property values
 	 (header-props
@@ -189,13 +189,7 @@ variables and values specified in props"
 		    (mapcar (lambda (pair)
 			      (cons (car pair) (org-babel-read (cdr pair))))
 			    props))
-		  header-props))
-	 ;; collect all property names
-	 (prop-names
-	  (mapcar 'intern (delete-dups
-			   (apply 'append (mapcar (lambda (header)
-						    (mapcar 'car header))
-						  header-props))))))
+		  header-props)))
     (append
      (list
       (if colnames colnames (mapcar (lambda (el) (format stringformat el)) cols))
