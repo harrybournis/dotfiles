@@ -1094,7 +1094,7 @@ Improvement on evil-leader. Specify mutliple leaders.
 #+BEGIN_SRC emacs-lisp
   (use-package magit
     :straight t
-    :commands (magit-status magit-blame-echo magit-log-buffer-file)
+    :commands (magit-status magit-blame-echo magit-blame-quit magit-log-buffer-file)
     :config
     (with-eval-after-load 'magit (evil-collection-magit-init))
 
