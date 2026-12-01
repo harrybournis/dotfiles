@@ -791,7 +791,8 @@ mode only when it is needed.
     (setq evil-collection-mode-list
           `(eshell
             calendar
-            custom
+            (csv "csv-mode")
+            (custom cus-edit)
             cus-theme
             deadgrep
             debbugs
@@ -806,14 +807,16 @@ mode only when it is needed.
             elfeed
             emms
             eval-sexp-fu
+            evil-ghostel
             ggtags
             git-timemachine
             help
             ibuffer
             image
+            (image image-mode)
             image+
-            magit
-            neotree
+            (magit magit-submodule)
+            markdown-mode
             info
             man
             org-roam
