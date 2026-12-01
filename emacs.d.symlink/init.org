@@ -102,7 +102,7 @@ Variables are set here that are used in the configuration below
   ;; always indent with spaces and 2 spaces
   (setq-default indent-tabs-mode  nil
                 default-tab-width 2
-                eldoc-idle-dealy 0.8
+                eldoc-idle-delay 0.8
                 c-default-style "linux"
                 c-basic-offset 2
                 fill-column 80
@@ -228,6 +228,11 @@ The long lost Emacs string manipulation [[https://github.com/magnars/s.el][libra
   (use-package org
     :straight '(:type git :host github :branch "main" :depth 1 :repo "emacs-straight/org-mode")
     :config
+    ;; Org 10 defines `org-archive-tag` in org-archive.el, but org-mode
+    ;; reads it while setting font-lock. Load it first, or visiting an
+    ;; Org file signals (void-variable org-archive-tag).
+    (require 'org-archive)
+
     ;; Element cache makes it slow for some reason
     (setq org-element-cache-persistent nil)
 
@@ -1031,6 +1036,7 @@ Improvement on evil-leader. Specify mutliple leaders.
       "c"         'hbournis/project-relative-path-to-clipboard
       "C"         'hbournis/copy-filename-to-clipboard
       "RET"       'xref-find-definitions
+      "b"         'xref-go-back
       "of"        'org-roam-node-find
       "oi"        'org-roam-node-insert
       "ot"        'org-roam-buffer-toggle
@@ -1107,7 +1113,9 @@ Improvement on evil-leader. Specify mutliple leaders.
     (transient-append-suffix 'magit-push "-u"
       '(1 "=s" "Skip gitlab pipeline" "--push-option=ci.skip"))
 
-    (setq magit-blame-echo-style 'headings)
+    (setq magit-blame-echo-style 'headings
+          magit-revision-insert-related-refs-display-alist '((merged . nil)
+                                                             (parents . nil)))
 
     ;; Source: https://github.com/doomemacs/doomemacs/commit/641cef98480baf7af29eeaa6825044a1c40846d4
     (defun +magit|update-vc ()
@@ -1118,6 +1126,19 @@ Improvement on evil-leader. Specify mutliple leaders.
 
     (add-hook 'magit-post-refresh-hook #'+magit|update-vc))
 #+END_SRC
+*** WORK_ONLY magit-delta
+#+begin_src emacs-lisp
+  (use-package magit-delta
+    :straight t
+    :hook (magit-mode . magit-delta-mode)
+    :custom (magit-delta-delta-args '("--max-line-distance" "0.6" "--true-color" "always" "--color-only" "--side-by-side")))
+#+end_src
+*** WORK_ONLY treemacs-magit
+#+begin_src emacs-lisp
+  (use-package treemacs-magit-mode
+    :straight (treemacs-magit-mode :type git :host github :repo "gnufied/treeview-magit")
+    :commands (treemacs-magit treemacs-magit-branch treemacs-magit-pr))
+#+end_src
 *** smerge-mode
 Easily resolve git conflicts [[https://github.com/alphapapa/unpackaged.el#smerge-mode][Source]]
 
@@ -1342,13 +1363,6 @@ Spell checking. Needs the aspell program installed.
     (corfu-history-mode)
     (savehist-mode))
 
-  (use-package corfu-terminal
-    :straight t
-    :after corfu
-    :defer
-    :init
-    (add-hook 'corfu-mode-hook 'hbournis/set-corfu-terminal-for-frame))
-
   (use-package cape
     :straight t
     :defer t
@@ -1377,27 +1391,27 @@ Spell checking. Needs the aspell program installed.
       (add-to-list
        'eglot-server-programs
        '((ruby-mode ruby-ts-mode) . ("ruby-lsp"
-         :initializationOptions
-         (:formatter "rubocop"
-                     :linters ["rubocop"]
-                     :enabledFeatures (:codeActions t
-                                       :codeLens t
-                                       :completion t
-                                       :definition t
-                                       :diagnostics t
-                                       :documentHighlights t
-                                       :documentLink t
-                                       :documentSymbols t
-                                       :foldingRanges t
-                                       :formatting t
-                                       :hover t
-                                       :inlayHint t
-                                       :onTypeFormatting t
-                                       :selectionRanges t
-                                       :semanticHighlighting t
-                                       :signatureHelp t
-                                       :typeHierarchy t
-                                       :workspaceSymbol t))))))
+                                     :initializationOptions
+                                     (:formatter "rubocop"
+                                                 :linters ["rubocop"]
+                                                 :enabledFeatures (:codeActions t
+                                                                   :codeLens t
+                                                                   :completion t
+                                                                   :definition t
+                                                                   :diagnostics t
+                                                                   :documentHighlights t
+                                                                   :documentLink t
+                                                                   :documentSymbols t
+                                                                   :foldingRanges t
+                                                                   :formatting t
+                                                                   :hover t
+                                                                   :inlayHint t
+                                                                   :onTypeFormatting t
+                                                                   :selectionRanges t
+                                                                   :semanticHighlighting t
+                                                                   :signatureHelp t
+                                                                   :typeHierarchy t
+                                                                   :workspaceSymbol t))))))
     :custom
     (eglot-events-buffer-config '(:size 0 :format full)) ; performance improvement
     (eglot-code-action-indicator "*")
@@ -1713,13 +1727,11 @@ Improved dired and ranger [[https://github.com/alexluigit/dirvish][replacement]]
     (evil-define-minor-mode-key 'normal 'git-timemachine-mode
       (kbd "<return>")  'git-timemachine-show-commit))
 #+END_SRC
-*** dumb-jumb
+*** dumb-jump
 #+begin_src emacs-lisp
   (use-package dumb-jump
     :straight t
-    :commands (dumb-jump-go dumb-jump-result-follow)
-    :init
-    (add-hook 'xref-backend-functions #'dumb-jump-xref-activate)
+    :after eglot
     :config
     (setq dumb-jump-prefer-searcher 'rg
           dumb-jump-aggressive nil
