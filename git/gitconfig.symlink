@@ -17,6 +17,7 @@
         precomposeunicode = true
         editor = /usr/bin/vim
         excludesfile = ~/.gitignore
+        commentchar = >
 [diff]
         tool = meld
 [help]
