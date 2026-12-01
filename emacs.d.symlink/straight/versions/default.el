@@ -15,7 +15,6 @@
  ("dash.el" . "af5ea5d8a13735fa27d2c3e6f756d065639a7b45")
  ("deadgrep" . "edb1957d0d6033698c6784686b27508034003fa0")
  ("dirvish" . "d877433f957a363ad78b228e13a8e5215f2d6593")
- ("docker-compose-mode" . "abaa4f3aeb5c62d7d16e186dd7d77f4e846e126a")
  ("docker.el" . "91233a7c559d87c47de6193a64913732756f0799")
  ("dockerfile-mode" . "8135740bfc6ad96ab82d39d9fe68dbce56180f4c")
  ("dumb-jump" . "21545d3b8637b38f1930176f1c4782943ce3c0bd")

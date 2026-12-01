@@ -1760,11 +1760,6 @@ Improved dired and ranger [[https://github.com/alexluigit/dirvish][replacement]]
     :config
     (add-to-list 'auto-mode-alist '("Dockerfile\\'" . dockerfile-mode)))
 #+END_SRC
-**** NOT_WINDOWS docker-compose-mode
-#+BEGIN_SRC emacs-lisp
-  (use-package docker-compose-mode
-    :straight t)
-#+END_SRC
 *** restclient.el
 #+BEGIN_SRC emacs-lisp
   (use-package restclient
@@ -2386,14 +2381,6 @@ Enhancements to ruby-mode for RSpec files.
     :config
     (inf-ruby-switch-setup)
     (setq minitest-use-rails t))
-#+END_SRC
-**** UNIX_ONLY bundler
-Interact with bundler with Emacs
-
-#+BEGIN_SRC emacs-lisp
-  (use-package bundler
-    :straight t
-    :after ruby-ts-mode)
 #+END_SRC
 **** UNIX_ONLY ruby-json-to-hash
 #+begin_src emacs-lisp
