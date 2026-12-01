@@ -1800,9 +1800,10 @@ Redis client
 #+END_SRC
 *** olivetti
 #+BEGIN_SRC emacs-lisp
+  ;; Disable it for a single file
+  ;; # -*- mode: Org; eval: (progn (olivetti-mode 0) (org-modern-mode 0)) -*- #
   (use-package olivetti
     :straight t
-    :hook (org-mode . olivetti-mode)
     :hook (markdown-mode . olivetti-mode)
     :config
     (setq-default olivetti-body-width 110)
@@ -1968,6 +1969,11 @@ see logs easily
     :straight (:host github :repo "harrybournis/emacs-pets" :files ("*.el" "pets/*/*"))
     ;; :straight (:local-repo "~/.emacs.d/lisp/emacs-pets" :files ("*.el" "pets/*/*"))
     :hook (custom-mode-line-mode . emacs-pets-mode))
+#+end_src
+*** NOT_WORK qrencode
+#+begin_src emacs-lisp
+  (use-package qrencode
+    :straight t)
 #+end_src
 ** Programming Language Specific
 *** File Formats
