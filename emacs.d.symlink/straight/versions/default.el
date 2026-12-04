@@ -72,7 +72,6 @@
  ("nongnu-elpa" . "f5b312b749043106a17f388ea3d153239b9bd541")
  ("olivetti" . "845eb7a95a3ca3325f1120c654d761b91683f598")
  ("orderless" . "9cf1c90e2501566ceba59f3220b4630995004efd")
- ("org" . "76ce3fcc573e79d186e4ab6b8d6c06c9d078e498")
  ("org-agenda-property" . "3b469f3e93de0036547f3631cd0366d53f7584c8")
  ("org-cliplink" . "13e0940b65d22bec34e2de4bc8cba1412a7abfbc")
  ("org-fancy-priorities" . "7f677c6c14ecf05eab8e0efbfe7f1b00ae68eb1d")

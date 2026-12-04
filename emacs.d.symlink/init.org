@@ -226,13 +226,8 @@ The long lost Emacs string manipulation [[https://github.com/magnars/s.el][libra
 **** Org
 #+BEGIN_SRC emacs-lisp
   (use-package org
-    :straight '(:type git :host github :branch "main" :depth 1 :repo "emacs-straight/org-mode")
+    :straight '(:type built-in)
     :config
-    ;; Org 10 defines `org-archive-tag` in org-archive.el, but org-mode
-    ;; reads it while setting font-lock. Load it first, or visiting an
-    ;; Org file signals (void-variable org-archive-tag).
-    (require 'org-archive)
-
     ;; Element cache makes it slow for some reason
     (setq org-element-cache-persistent nil)
 
