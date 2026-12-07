@@ -1122,12 +1122,27 @@ Improvement on evil-leader. Specify mutliple leaders.
 
     (add-hook 'magit-post-refresh-hook #'+magit|update-vc))
 #+END_SRC
-*** WORK_ONLY magit-delta
+*** magit-delta
 #+begin_src emacs-lisp
   (use-package magit-delta
     :straight t
     :hook (magit-mode . magit-delta-mode)
     :custom (magit-delta-delta-args '("--max-line-distance" "0.6" "--true-color" "always" "--color-only" "--side-by-side")))
+#+end_src
+*** code-review-mode
+#+begin_src emacs-lisp
+  (use-package code-review-mode
+    :straight (:local-repo "~/.emacs.d/lisp/code-review-mode")
+    :demand t
+    :after magit
+    :custom
+    (code-review-show-line-numbers t)
+    (code-review-pinned-view-style 'overlay) ; or 'buffer
+    (code-review-state-max-entries 100)
+    ;; (code-review-seen-badge "✓")
+    ;; (code-review-pinned-badge "★")
+    :config
+    (code-review-setup-magit-integration))
 #+end_src
 *** WORK_ONLY treemacs-magit
 #+begin_src emacs-lisp
