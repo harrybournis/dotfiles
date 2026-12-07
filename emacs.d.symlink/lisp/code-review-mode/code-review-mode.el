@@ -48,6 +48,13 @@
                  (const :tag "Separate buffer" buffer))
   :group 'code-review)
 
+(defcustom code-review-replace-magit-diff-dwim t
+  "Whether `code-review-setup-magit-integration' replaces `d d' in Magit.
+When non-nil, `d d' (`magit-diff' -> `d') invokes `code-review-dwim',
+and `magit-diff-dwim' remains available on `D'."
+  :type 'boolean
+  :group 'code-review)
+
 (defface code-review-seen-heading
   '((t :inherit shadow))
   "Face applied to section headings marked as seen."
@@ -871,9 +878,56 @@ Uses the commit at point in Magit buffers, or prompts with prefix arg."
     (code-review--setup-buffer 'commit rev args files)))
 
 ;;;###autoload
+(defun code-review-dwim (&optional args files)
+  "Open `code-review-mode' for the commit or commit range at point/region.
+Mirrors `magit-diff-dwim': opens a single commit with
+`code-review-show-commit', a highlighted commit range or branch/log
+range with `code-review-diff-range', and falls back to Magit for
+unstaged, staged, unmerged, or stash contexts."
+  (interactive (magit-diff-arguments))
+  (let ((default-directory default-directory)
+        (section (magit-current-section)))
+    (cond
+     ((magit-section-match 'module section)
+      (setq default-directory
+            (expand-file-name
+             (file-name-as-directory (oref section value))))
+      (code-review-diff-range (oref section range) args files))
+     (t
+      (when (magit-section-match 'module-commit section)
+        (setq args nil
+              files nil
+              default-directory
+              (expand-file-name
+               (file-name-as-directory (magit-section-parent-value section)))))
+      (pcase (magit-diff--dwim)
+        ('unmerged (magit-diff-unmerged args files))
+        ('unstaged (magit-diff-unstaged args files))
+        ('staged
+         (let ((file (magit-file-at-point)))
+           (if (and file (equal (cddr (car (magit-file-status file))) '(?D ?U)))
+               (magit-diff-unmerged args (list file))
+             (magit-diff-staged nil args files))))
+        (`(stash . ,value) (magit-stash-show value args))
+        (`(commit . ,value)
+         (code-review-show-commit value args files))
+        ((and range (pred stringp))
+         (code-review-diff-range range args files))
+        (_ (call-interactively #'code-review-diff-range)))))))
+
+;;;###autoload
 (defun code-review-setup-magit-integration ()
-  "Register `code-review-mode' commands in Magit's `magit-diff' transient."
+  "Register `code-review-mode' commands in Magit's `magit-diff' transient.
+When `code-review-replace-magit-diff-dwim' is non-nil, replaces `d'
+(`magit-diff-dwim') with `code-review-dwim' and moves `magit-diff-dwim'
+to `D'."
   (with-eval-after-load 'magit-diff
+    (when code-review-replace-magit-diff-dwim
+      (transient-replace-suffix 'magit-diff "d"
+        '("d" "Review dwim" code-review-dwim))
+      (unless (ignore-errors (transient-get-suffix 'magit-diff "D"))
+        (transient-append-suffix 'magit-diff "d"
+          '("D" "Magit diff dwim" magit-diff-dwim))))
     (unless (ignore-errors (transient-get-suffix 'magit-diff "R"))
       (transient-append-suffix 'magit-diff "r"
         '("R" "Review range" code-review-diff-range)))

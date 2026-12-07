@@ -622,5 +622,55 @@ Binary files pic.png and pic.png differ
               (when (buffer-live-p buf) (kill-buffer buf)))))
       (delete-directory dir t))))
 
+(ert-deftest code-review-test-dwim-dispatch-and-magit-integration ()
+  (let ((dir (make-temp-file "code-review-dwim-" t))
+        (code-review-state-file nil))
+    (unwind-protect
+        (let ((default-directory (file-name-as-directory dir))
+              (magit-display-buffer-function
+               #'magit-display-buffer-same-window-except-diff-v1))
+          (call-process "git" nil nil nil "init" "-b" "main")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a1\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Init")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a2\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Second")
+
+          ;; DWIM on single commit -> opens commit mode
+          (cl-letf (((symbol-function 'magit-diff--dwim)
+                     (lambda () '(commit . "HEAD"))))
+            (let ((buf (code-review-dwim)))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (should (eq major-mode 'code-review-mode))
+                    (should (eq code-review--kind 'commit))
+                    (should (equal code-review--target "HEAD")))
+                (when (buffer-live-p buf) (kill-buffer buf)))))
+
+          ;; DWIM on highlighted range -> opens range mode
+          (with-temp-buffer
+            (setq default-directory (file-name-as-directory dir))
+            (cl-letf (((symbol-function 'magit-diff--dwim)
+                       (lambda () "HEAD~1..HEAD")))
+              (let ((buf (code-review-dwim)))
+                (unwind-protect
+                    (with-current-buffer buf
+                      (should (eq major-mode 'code-review-mode))
+                      (should (eq code-review--kind 'range))
+                      (should (equal code-review--target "HEAD~1..HEAD")))
+                  (when (buffer-live-p buf) (kill-buffer buf))))))
+
+          ;; Magit transient integration replaces "d" with code-review-dwim (idempotently)
+          (code-review-setup-magit-integration)
+          (code-review-setup-magit-integration)
+          (let ((d-suffix (transient-get-suffix 'magit-diff "d"))
+                (D-suffix (transient-get-suffix 'magit-diff "D")))
+            (should (eq (plist-get (cdr d-suffix) :command) 'code-review-dwim))
+            (should (eq (plist-get (cdr D-suffix) :command) 'magit-diff-dwim))))
+      (delete-directory dir t))))
+
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here
