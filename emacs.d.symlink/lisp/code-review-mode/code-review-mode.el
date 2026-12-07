@@ -192,6 +192,10 @@
     (goto-char (oref section start))
     (pos-eol)))
 
+(defun code-review--clear-all-seen-overlays ()
+  "Remove all seen overlays in the current buffer."
+  (remove-overlays nil nil 'code-review-seen t))
+
 (defun code-review--clear-seen-overlays (section)
   "Remove seen overlays on SECTION's heading."
   (let ((beg (oref section start))
@@ -216,6 +220,7 @@
 
 (defun code-review--apply-seen-state ()
   "Hide all seen sections and decorate their headings."
+  (code-review--clear-all-seen-overlays)
   (when (and magit-root-section code-review--state)
     (code-review--walk-sections
      magit-root-section
@@ -226,7 +231,7 @@
 
 (defun code-review--clear-pin-overlays ()
   "Remove all [PINNED] heading badge overlays in the current buffer."
-  (remove-overlays (point-min) (point-max) 'code-review-pinned t))
+  (remove-overlays nil nil 'code-review-pinned t))
 
 (defun code-review--apply-pin-overlays ()
   "Attach [PINNED] badges to all pinned file and hunk headings."
@@ -245,7 +250,7 @@
 
 (defun code-review--clear-pin-filter-overlays ()
   "Remove all in-buffer pinned-only filter overlays."
-  (remove-overlays (point-min) (point-max) 'code-review-pin-filter t)
+  (remove-overlays nil nil 'code-review-pin-filter t)
   (remove-from-invisibility-spec 'code-review-pin-filter))
 
 (defun code-review--make-pin-filter-overlay (beg end)
@@ -827,6 +832,7 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
     (magit-setup-buffer #'code-review-mode locked
       (code-review--kind kind)
       (code-review--target target)
+      (code-review--pinned-only nil)
       (magit-buffer-revision rev)
       (magit-buffer-diff-range range)
       (magit-buffer-diff-typearg nil)

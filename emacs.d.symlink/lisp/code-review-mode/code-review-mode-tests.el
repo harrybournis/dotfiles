@@ -211,13 +211,15 @@ index 3333333..4444444 100644
                 (when (buffer-live-p buf) (kill-buffer buf))))
 
             ;; Open range HEAD~1..HEAD in code-review-mode
-            (let ((buf (code-review-diff-range "HEAD~1..HEAD")))
-              (unwind-protect
-                  (with-current-buffer buf
-                    (should (eq major-mode 'code-review-mode))
-                    (should (eq code-review--kind 'range))
-                    (should (= (length (code-review-test--find-file-sections)) 2)))
-                (when (buffer-live-p buf) (kill-buffer buf))))))
+            (with-temp-buffer
+              (setq default-directory (file-name-as-directory dir))
+              (let ((buf (code-review-diff-range "HEAD~1..HEAD")))
+                (unwind-protect
+                    (with-current-buffer buf
+                      (should (eq major-mode 'code-review-mode))
+                      (should (eq code-review--kind 'range))
+                      (should (= (length (code-review-test--find-file-sections)) 2)))
+                  (when (buffer-live-p buf) (kill-buffer buf)))))))
       (delete-directory dir t))))
 
 ;;; Iteration 2 Tests: Source File Line Numbers
@@ -563,11 +565,62 @@ Binary files pic.png and pic.png differ
                       (code-review-reset-state)
                       (should (equal (code-review-test--file-names)
                                      '("a.txt" "b.txt" "c.txt")))
-                      (should (code-review-state-empty-p
-                               (code-review-state-load code-review--review-key))))
-                  (when (buffer-live-p buf) (kill-buffer buf)))))))
+                    (should (code-review-state-empty-p
+                             (code-review-state-load code-review--review-key))))
+                (when (buffer-live-p buf) (kill-buffer buf)))))))
       (delete-directory dir t)
       (delete-directory state-dir t))))
+
+(defun code-review-test--seen-badge-overlays ()
+  "Return all `[seen]' badge overlays currently in the buffer."
+  (seq-filter (lambda (ov)
+                (and (overlay-get ov 'code-review-seen)
+                     (overlay-get ov 'after-string)))
+              (overlays-in (point-min) (point-max))))
+
+(ert-deftest code-review-test-no-stale-seen-overlays-on-refresh-or-reuse ()
+  (let* ((dir (make-temp-file "code-review-stale-ov-" t))
+         (code-review-state-file nil))
+    (unwind-protect
+        (let ((default-directory (file-name-as-directory dir))
+              (magit-display-buffer-function
+               #'magit-display-buffer-same-window-except-diff-v1))
+          (call-process "git" nil nil nil "init" "-b" "main")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a1\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Commit 1")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a2\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Commit 2")
+          (with-temp-file (expand-file-name "b.txt" dir) (insert "b1\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Commit 3")
+
+          (let ((buf (code-review-show-commit "HEAD~1")))
+            (unwind-protect
+                (progn
+                  ;; Mark a.txt seen and refresh 3 times
+                  (with-current-buffer buf
+                    (goto-char (oref (car (code-review-test--find-file-sections)) start))
+                    (code-review-toggle-seen)
+                    (dotimes (_ 3)
+                      (magit-refresh-buffer))
+                    ;; Exactly 1 [seen] badge on a.txt, and NONE at point-min
+                    (let ((badges (code-review-test--seen-badge-overlays)))
+                      (should (= (length badges) 1))
+                      (should (> (overlay-start (car badges)) (point-min)))))
+                  ;; Reuse the same buffer for a different commit (HEAD)
+                  (let ((buf2 (with-temp-buffer
+                                (setq default-directory (file-name-as-directory dir))
+                                (code-review-show-commit "HEAD"))))
+                    (should (eq buf buf2))
+                    (with-current-buffer buf2
+                      ;; Zero [seen] badges should remain in the new commit view
+                      (should (null (code-review-test--seen-badge-overlays))))))
+              (when (buffer-live-p buf) (kill-buffer buf)))))
+      (delete-directory dir t))))
 
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here

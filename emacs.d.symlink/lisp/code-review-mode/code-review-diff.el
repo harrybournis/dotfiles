@@ -300,7 +300,7 @@ If PINNED-ONLY is non-nil, include only pinned files and pinned hunks."
 
 (defun code-review-diff-clear-line-numbers ()
   "Remove all source line-number overlays in the current buffer."
-  (remove-overlays (point-min) (point-max) 'code-review-line-number t))
+  (remove-overlays nil nil 'code-review-line-number t))
 
 (defun code-review-diff-apply-line-numbers ()
   "Render old/new source line-number overlays on all diff hunks in buffer."
