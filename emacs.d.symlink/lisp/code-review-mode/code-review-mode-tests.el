@@ -738,5 +738,40 @@ Binary files pic.png and pic.png differ
       (remove-hook 'magit-diff-wash-diffs-hook hook-fn)
       (delete-directory dir t))))
 
+(ert-deftest code-review-test-custom-badge-strings ()
+  (let ((code-review-seen-badge "[done]")
+        (code-review-pinned-badge "*"))
+    (code-review-test--with-washed-buffer
+     code-review-test--sample-diff
+     (lambda ()
+       (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
+       (code-review-toggle-seen)
+       (goto-char (oref (nth 1 (code-review-test--find-file-sections)) start))
+       (code-review-toggle-pin)
+       (let ((seen-badges (code-review-test--seen-badge-overlays))
+             (pin-badges (seq-filter (lambda (ov) (overlay-get ov 'code-review-pinned))
+                                     (overlays-in (point-min) (point-max)))))
+         (should (= (length seen-badges) 1))
+         (should (equal (substring-no-properties
+                         (overlay-get (car seen-badges) 'after-string))
+                        " [done]"))
+         (should (= (length pin-badges) 1))
+         (should (equal (substring-no-properties
+                         (overlay-get (car pin-badges) 'after-string))
+                        " *"))))))
+  ;; Nil/empty disables badge text overlays cleanly
+  (let ((code-review-seen-badge nil)
+        (code-review-pinned-badge ""))
+    (code-review-test--with-washed-buffer
+     code-review-test--sample-diff
+     (lambda ()
+       (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
+       (code-review-toggle-seen)
+       (goto-char (oref (nth 1 (code-review-test--find-file-sections)) start))
+       (code-review-toggle-pin)
+       (should (null (code-review-test--seen-badge-overlays)))
+       (should (null (seq-filter (lambda (ov) (overlay-get ov 'code-review-pinned))
+                                 (overlays-in (point-min) (point-max)))))))))
+
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here

@@ -62,6 +62,20 @@ Magit, as well as `magit-blame' and `d c', opens `code-review-mode'."
   :type 'boolean
   :group 'code-review)
 
+(defcustom code-review-seen-badge "[seen]"
+  "Text displayed on headings of sections marked as seen.
+Set to nil or an empty string to omit the badge text."
+  :type '(choice (string :tag "Badge text")
+                 (const :tag "None" nil))
+  :group 'code-review)
+
+(defcustom code-review-pinned-badge "[PINNED]"
+  "Text displayed on headings of pinned files and hunks.
+Set to nil or an empty string to omit the badge text."
+  :type '(choice (string :tag "Badge text")
+                 (const :tag "None" nil))
+  :group 'code-review)
+
 (defface code-review-seen-heading
   '((t :inherit shadow))
   "Face applied to section headings marked as seen."
@@ -216,21 +230,29 @@ Magit, as well as `magit-blame' and `d c', opens `code-review-mode'."
         (end (min (point-max) (1+ (code-review--heading-end section)))))
     (remove-overlays beg end 'code-review-seen t)))
 
+(defun code-review--format-badge (text face)
+  "Format badge TEXT with FACE, ensuring a single leading space.
+Returns nil if TEXT is nil or empty."
+  (when (and (stringp text) (not (string-empty-p text)))
+    (propertize (if (string-prefix-p " " text) text (concat " " text))
+                'face face)))
+
 (defun code-review--apply-seen-overlay (section)
   "Apply visual badge and dimmed face to SECTION if marked seen."
   (code-review--clear-seen-overlays section)
   (when (code-review--section-seen-p section)
     (let* ((beg (oref section start))
            (eol (code-review--heading-end section))
-           (face-ov (make-overlay beg eol))
-           (badge-ov (make-overlay eol eol)))
+           (face-ov (make-overlay beg eol)))
       (overlay-put face-ov 'code-review-seen t)
       (overlay-put face-ov 'face 'code-review-seen-heading)
       (overlay-put face-ov 'priority 50)
-      (overlay-put badge-ov 'code-review-seen t)
-      (overlay-put badge-ov 'after-string
-                   (propertize " [seen]" 'face 'code-review-seen-badge))
-      (overlay-put badge-ov 'priority 50))))
+      (when-let* ((badge (code-review--format-badge
+                          code-review-seen-badge 'code-review-seen-badge)))
+        (let ((badge-ov (make-overlay eol eol)))
+          (overlay-put badge-ov 'code-review-seen t)
+          (overlay-put badge-ov 'after-string badge)
+          (overlay-put badge-ov 'priority 50))))))
 
 (defun code-review--apply-seen-state ()
   "Hide all seen sections and decorate their headings."
@@ -244,23 +266,24 @@ Magit, as well as `magit-blame' and `d c', opens `code-review-mode'."
          (code-review--apply-seen-overlay sec))))))
 
 (defun code-review--clear-pin-overlays ()
-  "Remove all [PINNED] heading badge overlays in the current buffer."
+  "Remove all pinned heading badge overlays in the current buffer."
   (remove-overlays nil nil 'code-review-pinned t))
 
 (defun code-review--apply-pin-overlays ()
-  "Attach [PINNED] badges to all pinned file and hunk headings."
+  "Attach pinned badges to all pinned file and hunk headings."
   (code-review--clear-pin-overlays)
-  (when (and magit-root-section code-review--state)
-    (code-review--walk-sections
-     magit-root-section
-     (lambda (sec)
-       (when (code-review--section-pinned-p sec)
-         (let* ((eol (code-review--heading-end sec))
-                (ov (make-overlay eol eol)))
-           (overlay-put ov 'code-review-pinned t)
-           (overlay-put ov 'after-string
-                        (propertize " [PINNED]" 'face 'code-review-pinned-badge))
-           (overlay-put ov 'priority 60)))))))
+  (when-let* ((badge (code-review--format-badge
+                      code-review-pinned-badge 'code-review-pinned-badge)))
+    (when (and magit-root-section code-review--state)
+      (code-review--walk-sections
+       magit-root-section
+       (lambda (sec)
+         (when (code-review--section-pinned-p sec)
+           (let* ((eol (code-review--heading-end sec))
+                  (ov (make-overlay eol eol)))
+             (overlay-put ov 'code-review-pinned t)
+             (overlay-put ov 'after-string badge)
+             (overlay-put ov 'priority 60))))))))
 
 (defun code-review--clear-pin-filter-overlays ()
   "Remove all in-buffer pinned-only filter overlays."
