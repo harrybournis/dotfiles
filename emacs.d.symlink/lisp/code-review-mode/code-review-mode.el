@@ -55,6 +55,13 @@ and `magit-diff-dwim' remains available on `D'."
   :type 'boolean
   :group 'code-review)
 
+(defcustom code-review-replace-magit-show-commit t
+  "Whether `code-review-setup-magit-integration' redirects `magit-show-commit'.
+When non-nil, pressing RET on a commit (or highlighted commit range) in
+Magit, as well as `magit-blame' and `d c', opens `code-review-mode'."
+  :type 'boolean
+  :group 'code-review)
+
 (defface code-review-seen-heading
   '((t :inherit shadow))
   "Face applied to section headings marked as seen."
@@ -861,21 +868,39 @@ using `magit-diff-read-range-or-commit'."
   (code-review--setup-buffer 'range rev-or-range args files))
 
 ;;;###autoload
-(defun code-review-show-commit (rev &optional args files)
+(defun code-review-show-commit (rev &optional args files module)
   "Open a `code-review-mode' buffer for single commit REV.
-Uses the commit at point in Magit buffers, or prompts with prefix arg."
+Uses the commit at point in Magit buffers, or prompts with prefix arg.
+Optional MODULE specifies a submodule path, matching `magit-show-commit'."
   (interactive
-   (pcase-let* ((atpoint (or (magit-thing-at-point 'git-revision t)
+   (pcase-let* ((mcommit (magit-section-value-if 'module-commit))
+                (atpoint (or mcommit
+                             (magit-thing-at-point 'git-revision t)
                              (magit-branch-or-commit-at-point)))
                 (`(,args ,files) (magit-diff-arguments 'code-review-mode)))
      (list (or (and (not current-prefix-arg) atpoint)
                (magit-read-branch-or-commit "Review commit" atpoint))
            args
-           files)))
-  (magit-with-toplevel
-    (unless (magit-commit-oid rev t)
-      (user-error "%s cannot be dereferenced as a commit" rev))
-    (code-review--setup-buffer 'commit rev args files)))
+           files
+           (and mcommit
+                (magit-section-parent-value (magit-current-section))))))
+  (let* ((file (magit-file-relative-name))
+         (line (and file (line-number-at-pos))))
+    (magit-with-toplevel
+      (when module
+        (setq default-directory
+              (expand-file-name (file-name-as-directory module))))
+      (unless (magit-commit-oid rev t)
+        (user-error "%s cannot be dereferenced as a commit" rev))
+      (when file
+        (save-buffer))
+      (let ((buf (code-review--setup-buffer 'commit rev args files)))
+        (when file
+          (let ((offset (magit-diff-visit--offset line file "-R" rev))
+                (col (current-column)))
+            (with-current-buffer buf
+              (magit-diff--goto-file-position file offset col))))
+        buf))))
 
 ;;;###autoload
 (defun code-review-dwim (&optional args files)
@@ -915,12 +940,29 @@ unstaged, staged, unmerged, or stash contexts."
          (code-review-diff-range range args files))
         (_ (call-interactively #'code-review-diff-range)))))))
 
+(defun code-review--magit-show-commit-advice (orig-fn rev &optional args files module)
+  "Around advice for `magit-show-commit' to open in `code-review-mode'."
+  (if (not code-review-replace-magit-show-commit)
+      (funcall orig-fn rev args files module)
+    (let ((commits (and (use-region-p)
+                        (magit-region-values '(commit branch) t))))
+      (if commits
+          (progn
+            (deactivate-mark)
+            (code-review-diff-range
+             (concat (car (last commits)) ".." (car commits))
+             args files))
+        (code-review-show-commit rev args files module)))))
+
 ;;;###autoload
 (defun code-review-setup-magit-integration ()
-  "Register `code-review-mode' commands in Magit's `magit-diff' transient.
-When `code-review-replace-magit-diff-dwim' is non-nil, replaces `d'
-(`magit-diff-dwim') with `code-review-dwim' and moves `magit-diff-dwim'
-to `D'."
+  "Register `code-review-mode' commands in Magit.
+- When `code-review-replace-magit-diff-dwim' is non-nil, replaces `d d'
+  (`magit-diff-dwim') with `code-review-dwim' and moves `magit-diff-dwim'
+  to `D'.
+- When `code-review-replace-magit-show-commit' is non-nil, redirects
+  `magit-show-commit' (including RET on commits or highlighted commit
+  ranges) to `code-review-mode'."
   (with-eval-after-load 'magit-diff
     (when code-review-replace-magit-diff-dwim
       (transient-replace-suffix 'magit-diff "d"
@@ -928,12 +970,21 @@ to `D'."
       (unless (ignore-errors (transient-get-suffix 'magit-diff "D"))
         (transient-append-suffix 'magit-diff "d"
           '("D" "Magit diff dwim" magit-diff-dwim))))
+    (when code-review-replace-magit-show-commit
+      (advice-add 'magit-show-commit :around
+                  #'code-review--magit-show-commit-advice))
     (unless (ignore-errors (transient-get-suffix 'magit-diff "R"))
       (transient-append-suffix 'magit-diff "r"
         '("R" "Review range" code-review-diff-range)))
     (unless (ignore-errors (transient-get-suffix 'magit-diff "C"))
       (transient-append-suffix 'magit-diff "c"
         '("C" "Review commit" code-review-show-commit)))))
+
+;;;###autoload
+(defun code-review-teardown-magit-integration ()
+  "Remove `code-review-mode' advice on `magit-show-commit'."
+  (interactive)
+  (advice-remove 'magit-show-commit #'code-review--magit-show-commit-advice))
 
 ;;; Evil Integration
 

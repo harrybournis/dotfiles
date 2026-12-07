@@ -669,7 +669,33 @@ Binary files pic.png and pic.png differ
           (let ((d-suffix (transient-get-suffix 'magit-diff "d"))
                 (D-suffix (transient-get-suffix 'magit-diff "D")))
             (should (eq (plist-get (cdr d-suffix) :command) 'code-review-dwim))
-            (should (eq (plist-get (cdr D-suffix) :command) 'magit-diff-dwim))))
+            (should (eq (plist-get (cdr D-suffix) :command) 'magit-diff-dwim)))
+
+          ;; magit-show-commit redirects single commit and highlighted commit range
+          (unwind-protect
+              (progn
+                (with-temp-buffer
+                  (setq default-directory (file-name-as-directory dir))
+                  (let ((buf (magit-show-commit "HEAD")))
+                    (unwind-protect
+                        (with-current-buffer buf
+                          (should (eq major-mode 'code-review-mode))
+                          (should (eq code-review--kind 'commit))
+                          (should (equal code-review--target "HEAD")))
+                      (when (buffer-live-p buf) (kill-buffer buf)))))
+                (with-temp-buffer
+                  (setq default-directory (file-name-as-directory dir))
+                  (cl-letf (((symbol-function 'use-region-p) (lambda () t))
+                            ((symbol-function 'magit-region-values)
+                             (lambda (&rest _) '("HEAD" "HEAD~1"))))
+                    (let ((buf (magit-show-commit "HEAD")))
+                      (unwind-protect
+                          (with-current-buffer buf
+                            (should (eq major-mode 'code-review-mode))
+                            (should (eq code-review--kind 'range))
+                            (should (equal code-review--target "HEAD~1..HEAD")))
+                        (when (buffer-live-p buf) (kill-buffer buf)))))))
+            (code-review-teardown-magit-integration)))
       (delete-directory dir t))))
 
 (provide 'code-review-mode-tests)
