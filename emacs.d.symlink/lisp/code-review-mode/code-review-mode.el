@@ -1,0 +1,913 @@
+;;; code-review-mode.el --- Enhanced Magit diff mode for code reviews -*- lexical-binding: t; -*-
+
+;; Author: korkolis
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1") (magit "4.0.0"))
+;; Keywords: vc, tools, git
+
+;;; Commentary:
+
+;; `code-review-mode' is a Magit-derived major mode for reviewing commits and
+;; commit ranges with:
+;; - Magit section folding and navigation
+;; - "Seen" markers on files and hunks that stay collapsed on bulk expand
+;; - Evil keybindings (when `evil' is loaded)
+;; - Toggleable old/new source file line numbers per diff hunk
+;; - File reordering, file/hunk pinning to top, and pinned-only views
+;; - Per-commit and per-range persistent review state
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'eieio)
+(require 'seq)
+(require 'subr-x)
+(require 'magit)
+(require 'magit-diff)
+(require 'magit-section)
+(require 'code-review-diff)
+(require 'code-review-state)
+
+;;; Customization & Faces
+
+(defgroup code-review nil
+  "Enhanced Magit diff mode for code reviews."
+  :group 'magit-diff
+  :prefix "code-review-")
+
+(defcustom code-review-show-line-numbers t
+  "Whether to display old/new source file line numbers in diff hunks by default."
+  :type 'boolean
+  :group 'code-review)
+
+(defcustom code-review-pinned-view-style 'overlay
+  "How `code-review-toggle-pinned-only' displays pinned items.
+- `overlay': filter the current buffer in place using Emacs overlays.
+- `buffer': display only pinned items in a companion review buffer."
+  :type '(choice (const :tag "In-buffer overlay filter" overlay)
+                 (const :tag "Separate buffer" buffer))
+  :group 'code-review)
+
+(defface code-review-seen-heading
+  '((t :inherit shadow))
+  "Face applied to section headings marked as seen."
+  :group 'code-review)
+
+(defface code-review-seen-badge
+  '((t :inherit (shadow italic)))
+  "Face for the [seen] badge appended to seen section headings."
+  :group 'code-review)
+
+(defface code-review-pinned-badge
+  '((t :inherit (warning bold)))
+  "Face for the [PINNED] badge appended to pinned section headings."
+  :group 'code-review)
+
+;;; Buffer-local Variables
+
+(defvar-local code-review--kind nil
+  "Kind of review target: `commit' or `range'.")
+
+(defvar-local code-review--target nil
+  "The commit rev or diff range being reviewed.")
+
+(defvar-local code-review--review-key nil
+  "Canonical persistence key for the current commit or range.")
+
+(defvar-local code-review--state nil
+  "The `code-review-state' instance for this buffer.")
+
+(defvar-local code-review--show-line-numbers nil
+  "Buffer-local toggle for displaying source file line numbers in hunks.")
+
+(defvar-local code-review--raw-diff-cache nil
+  "Cached `code-review-diff-parsed' for instantaneous re-renders.")
+
+(defvar-local code-review--pinned-only nil
+  "Non-nil when in-buffer pinned-only overlay filter is active.")
+
+(defvar-local code-review--pinned-buffer-p nil
+  "Non-nil when this buffer is a separate pinned-only companion buffer.")
+
+(defvar-local code-review--source-buffer nil
+  "Main `code-review-mode' buffer associated with a pinned companion buffer.")
+
+(defvar-local code-review--pinned-buffer nil
+  "Companion pinned-only buffer associated with this review buffer.")
+
+(defvar code-review--reuse-cache nil
+  "Dynamically bound to t during cached re-renders to avoid re-running git.")
+
+;;; Section Helpers
+
+(defun code-review--diff-file-section-p (section)
+  "Return non-nil if SECTION is a diff file section (not a diffstat entry)."
+  (and section
+       (eq (oref section type) 'file)
+       (let ((parent (oref section parent)))
+         (not (and parent (eq (oref parent type) 'diffstat))))))
+
+(defun code-review--hunk-section-p (section)
+  "Return non-nil if SECTION is a diff hunk section."
+  (and section (eq (oref section type) 'hunk)))
+
+(defun code-review-section-key (section)
+  "Return a stable key identifying SECTION (file or hunk), or nil."
+  (cond
+   ((code-review--diff-file-section-p section)
+    (cons 'file (oref section value)))
+   ((code-review--hunk-section-p section)
+    (let ((parent (oref section parent)))
+      (when (code-review--diff-file-section-p parent)
+        (list 'hunk
+              (oref parent value)
+              (oref section from-range)
+              (oref section to-range)))))
+   (t nil)))
+
+(defun code-review--target-section (&optional section)
+  "Return SECTION or nearest enclosing file/hunk section at point."
+  (let ((sec (or section (magit-current-section))))
+    (while (and sec (not (code-review-section-key sec)))
+      (setq sec (oref sec parent)))
+    sec))
+
+(defun code-review--current-file-section ()
+  "Return the diff file section at or enclosing point, or nil."
+  (let ((sec (magit-current-section)))
+    (while (and sec (not (code-review--diff-file-section-p sec)))
+      (setq sec (oref sec parent)))
+    sec))
+
+(defun code-review--section-seen-p (section)
+  "Return non-nil if SECTION is marked as seen in the current buffer."
+  (when-let* ((state code-review--state)
+              (key (code-review-section-key section)))
+    (and (member key (code-review-state-seen state)) t)))
+
+(defun code-review--section-pinned-p (section)
+  "Return non-nil if SECTION is marked as pinned in the current buffer."
+  (when-let* ((state code-review--state)
+              (key (code-review-section-key section)))
+    (and (member key (code-review-state-pinned state)) t)))
+
+(defun code-review--file-has-pinned-hunk-p (file-section)
+  "Return non-nil if FILE-SECTION has any child hunk marked pinned."
+  (seq-some #'code-review--section-pinned-p (oref file-section children)))
+
+(defun code-review--walk-sections (section fn)
+  "Call FN on SECTION and all its descendants in pre-order."
+  (when section
+    (funcall fn section)
+    (dolist (child (oref section children))
+      (code-review--walk-sections child fn))))
+
+(defun code-review--find-section-by-key (key)
+  "Find and return the section in current buffer matching KEY, or nil."
+  (let (found)
+    (when (and key magit-root-section)
+      (code-review--walk-sections
+       magit-root-section
+       (lambda (sec)
+         (when (and (not found) (equal (code-review-section-key sec) key))
+           (setq found sec)))))
+    found))
+
+(defun code-review--diff-file-sections ()
+  "Return ordered list of all diff file sections in the current buffer."
+  (let (files)
+    (when magit-root-section
+      (code-review--walk-sections
+       magit-root-section
+       (lambda (sec)
+         (when (code-review--diff-file-section-p sec)
+           (push sec files)))))
+    (nreverse files)))
+
+;;; Visual Overlays (Seen, Pinned, Pin Filter)
+
+(defun code-review--heading-end (section)
+  "Return position just before the newline ending SECTION's heading."
+  (save-excursion
+    (goto-char (oref section start))
+    (pos-eol)))
+
+(defun code-review--clear-seen-overlays (section)
+  "Remove seen overlays on SECTION's heading."
+  (let ((beg (oref section start))
+        (end (min (point-max) (1+ (code-review--heading-end section)))))
+    (remove-overlays beg end 'code-review-seen t)))
+
+(defun code-review--apply-seen-overlay (section)
+  "Apply visual badge and dimmed face to SECTION if marked seen."
+  (code-review--clear-seen-overlays section)
+  (when (code-review--section-seen-p section)
+    (let* ((beg (oref section start))
+           (eol (code-review--heading-end section))
+           (face-ov (make-overlay beg eol))
+           (badge-ov (make-overlay eol eol)))
+      (overlay-put face-ov 'code-review-seen t)
+      (overlay-put face-ov 'face 'code-review-seen-heading)
+      (overlay-put face-ov 'priority 50)
+      (overlay-put badge-ov 'code-review-seen t)
+      (overlay-put badge-ov 'after-string
+                   (propertize " [seen]" 'face 'code-review-seen-badge))
+      (overlay-put badge-ov 'priority 50))))
+
+(defun code-review--apply-seen-state ()
+  "Hide all seen sections and decorate their headings."
+  (when (and magit-root-section code-review--state)
+    (code-review--walk-sections
+     magit-root-section
+     (lambda (sec)
+       (when (code-review--section-seen-p sec)
+         (magit-section-hide sec)
+         (code-review--apply-seen-overlay sec))))))
+
+(defun code-review--clear-pin-overlays ()
+  "Remove all [PINNED] heading badge overlays in the current buffer."
+  (remove-overlays (point-min) (point-max) 'code-review-pinned t))
+
+(defun code-review--apply-pin-overlays ()
+  "Attach [PINNED] badges to all pinned file and hunk headings."
+  (code-review--clear-pin-overlays)
+  (when (and magit-root-section code-review--state)
+    (code-review--walk-sections
+     magit-root-section
+     (lambda (sec)
+       (when (code-review--section-pinned-p sec)
+         (let* ((eol (code-review--heading-end sec))
+                (ov (make-overlay eol eol)))
+           (overlay-put ov 'code-review-pinned t)
+           (overlay-put ov 'after-string
+                        (propertize " [PINNED]" 'face 'code-review-pinned-badge))
+           (overlay-put ov 'priority 60)))))))
+
+(defun code-review--clear-pin-filter-overlays ()
+  "Remove all in-buffer pinned-only filter overlays."
+  (remove-overlays (point-min) (point-max) 'code-review-pin-filter t)
+  (remove-from-invisibility-spec 'code-review-pin-filter))
+
+(defun code-review--make-pin-filter-overlay (beg end)
+  "Create an invisibility filter overlay covering BEG..END."
+  (when (< beg end)
+    (let ((ov (make-overlay beg end)))
+      (overlay-put ov 'code-review-pin-filter t)
+      (overlay-put ov 'invisible 'code-review-pin-filter)
+      (overlay-put ov 'cursor-intangible t)
+      ov)))
+
+(defun code-review--apply-pin-filter-overlays ()
+  "Hide non-pinned files and hunks using `code-review-pin-filter' overlays."
+  (code-review--clear-pin-filter-overlays)
+  (when (and code-review--pinned-only magit-root-section code-review--state)
+    (add-to-invisibility-spec 'code-review-pin-filter)
+    ;; Hide diffstat when focused on pinned items.
+    (code-review--walk-sections
+     magit-root-section
+     (lambda (sec)
+       (when (eq (oref sec type) 'diffstat)
+         (code-review--make-pin-filter-overlay (oref sec start) (oref sec end)))))
+    (dolist (file-sec (code-review--diff-file-sections))
+      (cond
+       ((code-review--section-pinned-p file-sec)
+        ;; Directly pinned file: keep entire file visible.
+        nil)
+       ((code-review--file-has-pinned-hunk-p file-sec)
+        ;; File has pinned hunk(s): keep file heading & pinned hunks visible,
+        ;; hide unpinned hunks.
+        (dolist (child (oref file-sec children))
+          (unless (code-review--section-pinned-p child)
+            (code-review--make-pin-filter-overlay
+             (oref child start) (oref child end)))))
+       (t
+        ;; Completely unpinned file: hide entire file section.
+        (code-review--make-pin-filter-overlay
+         (oref file-sec start) (oref file-sec end)))))))
+
+;;; Header Line & Cached Re-render
+
+(defun code-review--update-header-line ()
+  "Update buffer header line reflecting target and active view filters."
+  (let* ((base (pcase code-review--kind
+                 ('commit (format "Code Review: commit %s"
+                                  (or magit-buffer-revision code-review--target)))
+                 (_ (format "Code Review: %s"
+                            (or magit-buffer-diff-range code-review--target)))))
+         (suffix (cond
+                  (code-review--pinned-buffer-p " [Pinned Buffer]")
+                  (code-review--pinned-only " [Pinned Only]")
+                  (t ""))))
+    (magit-set-header-line-format (concat base suffix))))
+
+(defun code-review--rerender-from-cache (&optional focus-key)
+  "Re-render current buffer from cached raw diff and move to FOCUS-KEY."
+  (let ((target-key (or focus-key
+                        (when-let* ((sec (code-review--target-section)))
+                          (code-review-section-key sec))))
+        (code-review--reuse-cache t))
+    (magit-refresh-buffer)
+    (when-let* ((sec (and target-key (code-review--find-section-by-key target-key))))
+      (goto-char (oref sec start)))))
+
+(defun code-review--sync-companion-buffer ()
+  "Refresh companion pinned or source buffer from cache if live."
+  (let ((other (if code-review--pinned-buffer-p
+                   code-review--source-buffer
+                 code-review--pinned-buffer)))
+    (when (buffer-live-p other)
+      (with-current-buffer other
+        (code-review--rerender-from-cache)))))
+
+;;; Persistence Helpers
+
+(defun code-review--ensure-state ()
+  "Ensure `code-review--state' is loaded for the current commit or range."
+  (unless code-review--pinned-buffer-p
+    (let ((key (and code-review--target
+                    (code-review-state-canonical-key
+                     code-review--kind code-review--target))))
+      (cond
+       ((and key (not (equal key code-review--review-key)))
+        (setq code-review--review-key key
+              code-review--state (code-review-state-load key)))
+       ((null code-review--state)
+        (setq code-review--state (code-review-state--create)))))))
+
+(defun code-review--persist-state ()
+  "Persist the current review state to `code-review-state-file'."
+  (let ((key (if code-review--pinned-buffer-p
+                 (and (buffer-live-p code-review--source-buffer)
+                      (buffer-local-value 'code-review--review-key
+                                          code-review--source-buffer))
+               code-review--review-key)))
+    (when (and key code-review--state)
+      (code-review-state-save key code-review--state))))
+
+(defun code-review-reset-state ()
+  "Clear saved seen/pinned/order state for the current commit or range."
+  (interactive)
+  (let ((fresh (code-review-state--create))
+        (key (if code-review--pinned-buffer-p
+                 (and (buffer-live-p code-review--source-buffer)
+                      (buffer-local-value 'code-review--review-key
+                                          code-review--source-buffer))
+               code-review--review-key)))
+    (setq code-review--state fresh
+          code-review--pinned-only nil)
+    (when (buffer-live-p code-review--source-buffer)
+      (with-current-buffer code-review--source-buffer
+        (setq code-review--state fresh
+              code-review--pinned-only nil)))
+    (when (buffer-live-p code-review--pinned-buffer)
+      (with-current-buffer code-review--pinned-buffer
+        (setq code-review--state fresh)))
+    (when key
+      (code-review-state-delete key))
+    (code-review--rerender-from-cache)
+    (code-review--sync-companion-buffer)
+    (message "Code review state reset.")))
+
+;;; Interactive Review Commands: Seen, Line Numbers, Reordering, Pinning
+
+(defun code-review--sections-for-action ()
+  "Return list of diff file/hunk sections selected by region or at point."
+  (let ((region-secs (seq-filter #'code-review-section-key
+                                 (magit-region-sections))))
+    (or region-secs
+        (when-let* ((sec (code-review--target-section)))
+          (list sec)))))
+
+(defun code-review-toggle-seen ()
+  "Toggle the \"seen\" state of the file or hunk section(s) at point.
+Marking a section as seen collapses it and prevents bulk-expand commands
+from expanding it until explicitly opened or unmarked."
+  (interactive)
+  (unless code-review--state
+    (setq code-review--state (code-review-state--create)))
+  (let ((sections (code-review--sections-for-action)))
+    (unless sections
+      (user-error "No file or hunk section at point"))
+    (let* ((all-seen (seq-every-p #'code-review--section-seen-p sections))
+           (mark-seen (not all-seen)))
+      (dolist (sec sections)
+        (let ((key (code-review-section-key sec)))
+          (if mark-seen
+              (progn
+                (cl-pushnew key (code-review-state-seen code-review--state)
+                            :test #'equal)
+                (magit-section-hide sec)
+                (code-review--apply-seen-overlay sec))
+            (setf (code-review-state-seen code-review--state)
+                  (cl-delete key (code-review-state-seen code-review--state)
+                             :test #'equal))
+            (code-review--clear-seen-overlays sec)
+            (magit-section-show sec))))
+      (when (use-region-p)
+        (deactivate-mark))
+      (code-review--persist-state)
+      (code-review--sync-companion-buffer))))
+
+(defun code-review-toggle-line-numbers ()
+  "Toggle display of old/new source file line numbers in diff hunks."
+  (interactive)
+  (setq code-review--show-line-numbers (not code-review--show-line-numbers))
+  (if code-review--show-line-numbers
+      (code-review-diff-apply-line-numbers)
+    (code-review-diff-clear-line-numbers)))
+
+(defun code-review--swap-adjacent (list index dir)
+  "Return copy of LIST with element at INDEX swapped by DIR (-1 or 1).
+Returns nil if swap would go out of bounds."
+  (let ((target (+ index dir)))
+    (when (and (>= target 0) (< target (length list)))
+      (let ((copy (copy-sequence list))
+            (a (nth index list))
+            (b (nth target list)))
+        (setf (nth index copy) b
+              (nth target copy) a)
+        copy))))
+
+(defun code-review--move-file (dir)
+  "Move the file section at point up (DIR = -1) or down (DIR = 1)."
+  (unless code-review--state
+    (setq code-review--state (code-review-state--create)))
+  (let ((file-sec (code-review--current-file-section)))
+    (unless file-sec
+      (user-error "No file section at point"))
+    (let* ((path (oref file-sec value))
+           (key (cons 'file path))
+           (pinned (code-review-state-pinned code-review--state)))
+      (if (member key pinned)
+          ;; Swap among directly-pinned files while keeping hunk pins intact.
+          (let* ((pinned-files (seq-filter (lambda (k) (eq (car-safe k) 'file)) pinned))
+                 (idx (cl-position key pinned-files :test #'equal))
+                 (swapped (and idx (code-review--swap-adjacent pinned-files idx dir))))
+            (unless swapped
+              (user-error "Cannot move pinned file further %s"
+                          (if (< dir 0) "up" "down")))
+            (let ((rest-pins (seq-remove (lambda (k) (eq (car-safe k) 'file)) pinned)))
+              (setf (code-review-state-pinned code-review--state)
+                    (append swapped rest-pins))))
+        ;; Swap among non-pinned files in current visual order.
+        (let* ((unpinned-paths
+                (delq nil
+                      (mapcar (lambda (sec)
+                                (let ((p (oref sec value)))
+                                  (unless (or (code-review--section-pinned-p sec)
+                                              (code-review--file-has-pinned-hunk-p sec))
+                                    p)))
+                              (code-review--diff-file-sections))))
+               (idx (cl-position path unpinned-paths :test #'equal))
+               (swapped (and idx (code-review--swap-adjacent unpinned-paths idx dir))))
+          (unless swapped
+            (user-error "Cannot move file further %s"
+                        (if (< dir 0) "up" "down")))
+          (setf (code-review-state-file-order code-review--state) swapped)))
+      (code-review--persist-state)
+      (code-review--rerender-from-cache key)
+      (code-review--sync-companion-buffer))))
+
+(defun code-review-move-file-up ()
+  "Move the current file section up one position in the review diff."
+  (interactive)
+  (code-review--move-file -1))
+
+(defun code-review-move-file-down ()
+  "Move the current file section down one position in the review diff."
+  (interactive)
+  (code-review--move-file 1))
+
+(defun code-review-toggle-pin ()
+  "Toggle pinned status of the file or hunk section(s) at point.
+Pinned items move to the first place in the list."
+  (interactive)
+  (unless code-review--state
+    (setq code-review--state (code-review-state--create)))
+  (let ((sections (code-review--sections-for-action)))
+    (unless sections
+      (user-error "No file or hunk section at point"))
+    (let* ((all-pinned (seq-every-p #'code-review--section-pinned-p sections))
+           (mark-pinned (not all-pinned))
+           (focus-key (code-review-section-key (car sections))))
+      (dolist (sec (if mark-pinned (reverse sections) sections))
+        (let ((key (code-review-section-key sec)))
+          (setf (code-review-state-pinned code-review--state)
+                (cl-delete key (code-review-state-pinned code-review--state)
+                           :test #'equal))
+          (when mark-pinned
+            (push key (code-review-state-pinned code-review--state)))))
+      (when (use-region-p)
+        (deactivate-mark))
+      ;; If overlay filter was active and nothing remains pinned, exit filter cleanly.
+      (when (and code-review--pinned-only
+                 (null (code-review-state-pinned code-review--state)))
+        (setq code-review--pinned-only nil))
+      (code-review--persist-state)
+      (code-review--rerender-from-cache focus-key)
+      (code-review--sync-companion-buffer))))
+
+(defun code-review--open-pinned-buffer ()
+  "Open or refresh the separate companion buffer showing only pinned items."
+  (let* ((source-buf (current-buffer))
+         (buf-name (format "*code-review-pinned: %s*"
+                           (or code-review--target (buffer-name))))
+         (pinned-buf (get-buffer-create buf-name))
+         (dir default-directory)
+         (kind code-review--kind)
+         (target code-review--target)
+         (state code-review--state)
+         (cache code-review--raw-diff-cache)
+         (rev magit-buffer-revision)
+         (range magit-buffer-diff-range)
+         (diff-args magit-buffer-diff-args)
+         (diff-files magit-buffer-diff-files)
+         (show-ln code-review--show-line-numbers))
+    (setq code-review--pinned-buffer pinned-buf)
+    (with-current-buffer pinned-buf
+      (setq default-directory dir)
+      (unless (derived-mode-p 'code-review-mode)
+        (code-review-mode))
+      (setq code-review--kind kind
+            code-review--target target
+            code-review--state state
+            code-review--raw-diff-cache cache
+            code-review--pinned-buffer-p t
+            code-review--source-buffer source-buf
+            code-review--show-line-numbers show-ln
+            magit-buffer-revision rev
+            magit-buffer-diff-range range
+            magit-buffer-diff-type 'committed
+            magit-buffer-diff-args diff-args
+            magit-buffer-diff-files diff-files)
+      (let ((code-review--reuse-cache t))
+        (magit-refresh-buffer)))
+    (pop-to-buffer pinned-buf)
+    pinned-buf))
+
+(defun code-review-toggle-pinned-only ()
+  "Toggle viewing only pinned files and hunks.
+Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
+  (interactive)
+  (unless code-review--state
+    (setq code-review--state (code-review-state--create)))
+  (cond
+   (code-review--pinned-buffer-p
+    (let ((src code-review--source-buffer))
+      (if (buffer-live-p src)
+          (pop-to-buffer src)
+        (kill-buffer (current-buffer)))))
+   ((eq code-review-pinned-view-style 'buffer)
+    (unless (code-review-state-pinned code-review--state)
+      (user-error "No pinned files or hunks"))
+    (code-review--open-pinned-buffer))
+   (t
+    ;; In-buffer overlay filter
+    (if code-review--pinned-only
+        (progn
+          (setq code-review--pinned-only nil)
+          (code-review--clear-pin-filter-overlays)
+          (code-review--update-header-line))
+      (unless (code-review-state-pinned code-review--state)
+        (user-error "No pinned files or hunks"))
+      (setq code-review--pinned-only t)
+      (code-review--apply-pin-filter-overlays)
+      (code-review--update-header-line)
+      ;; Move point to the first pinned section so cursor isn't on hidden text.
+      (when-let* ((first-key (car (code-review-state-pinned code-review--state)))
+                  (sec (code-review--find-section-by-key first-key)))
+        (goto-char (oref sec start)))))))
+
+;;; Protected Bulk-Expand Wrappers
+
+(defun code-review--unseen-hidden-body-p (section)
+  "Return non-nil if SECTION or an unseen descendant has a hidden body."
+  (unless (code-review--section-seen-p section)
+    (if-let* ((children (oref section children)))
+        (seq-some #'code-review--unseen-hidden-body-p children)
+      (and (oref section content)
+           (oref section hidden)))))
+
+(defun code-review--show-children-1 (section &optional depth)
+  "Mark unseen descendants of SECTION visible up to DEPTH."
+  (dolist (child (oref section children))
+    (unless (code-review--section-seen-p child)
+      (oset child hidden nil)
+      (if depth
+          (if (> depth 0)
+              (code-review--show-children-1 child (1- depth))
+            (magit-section-hide child))
+        (code-review--show-children-1 child)))))
+
+(defun code-review-section-show-children (section &optional depth)
+  "Recursively show children of SECTION, skipping sections marked seen."
+  (interactive (list (magit-current-section)))
+  (code-review--show-children-1 section depth)
+  (unless (code-review--section-seen-p section)
+    (magit-section-show section)))
+
+(defun code-review--show-headings-1 (section)
+  "Show headings of unseen children of SECTION."
+  (dolist (child (oref section children))
+    (unless (code-review--section-seen-p child)
+      (oset child hidden nil)
+      (when (or (oref child children)
+                (not (oref child content)))
+        (code-review--show-headings-1 child)))))
+
+(defun code-review-section-show-headings (section)
+  "Show headings of unseen children of SECTION."
+  (interactive (list (magit-current-section)))
+  (code-review--show-headings-1 section)
+  (unless (code-review--section-seen-p section)
+    (magit-section-show section)))
+
+(defun code-review-section-cycle (section)
+  "Cycle visibility of SECTION and its children, skipping seen sections."
+  (interactive (list (magit-current-section)))
+  (cond
+   ((eq section magit-root-section)
+    (code-review-section-cycle-global))
+   ((oref section hidden)
+    (magit-section-show section)
+    (magit-section-hide-children section))
+   (t
+    (let ((children (oref section children)))
+      (cond
+       ((and (seq-some (lambda (c) (and (not (code-review--section-seen-p c))
+                                        (oref c hidden)))
+                       children)
+             (seq-some (lambda (c) (oref c children)) children))
+        (code-review-section-show-headings section))
+       ((seq-some #'code-review--unseen-hidden-body-p children)
+        (code-review-section-show-children section))
+       (t
+        (magit-section-hide section)))))))
+
+(defun code-review-section-cycle-global ()
+  "Cycle visibility of all unseen sections in the current buffer."
+  (interactive)
+  (let ((children (oref magit-root-section children)))
+    (cond
+     ((and (seq-some (lambda (c) (and (not (code-review--section-seen-p c))
+                                      (oref c hidden)))
+                     children)
+           (seq-some (lambda (c) (oref c children)) children))
+      (code-review-section-show-headings magit-root-section))
+     ((seq-some #'code-review--unseen-hidden-body-p children)
+      (code-review-section-show-children magit-root-section))
+     (t
+      (mapc #'magit-section-hide children)))))
+
+(defun code-review-section-show-level (level)
+  "Show unseen sections up to LEVEL, skipping seen sections."
+  (if (< level 0)
+      (let ((s (magit-current-section)))
+        (setq level (- level))
+        (while (> (1- (length (magit-section-ident s))) level)
+          (setq s (oref s parent))
+          (goto-char (oref s start)))
+        (code-review-section-show-children magit-root-section (1- level)))
+    (dolist (section (or (magit-region-sections)
+                         (list (magit-current-section))))
+      (cl-do* ((s section (oref s parent))
+               (i (1- (length (magit-section-ident s))) (1- i)))
+          ((cond ((< i level)
+                  (code-review-section-show-children s (- level i 1))
+                  t)
+                 ((= i level)
+                  (magit-section-hide s)
+                  t))
+           (magit-section-goto s))))))
+
+(defun code-review-section-show-level-1 ()
+  "Show surrounding unseen sections on level 1."
+  (interactive)
+  (code-review-section-show-level 1))
+
+(defun code-review-section-show-level-1-all ()
+  "Show all unseen sections on level 1."
+  (interactive)
+  (code-review-section-show-level -1))
+
+(defun code-review-section-show-level-2 ()
+  "Show surrounding unseen sections up to level 2."
+  (interactive)
+  (code-review-section-show-level 2))
+
+(defun code-review-section-show-level-2-all ()
+  "Show all unseen sections up to level 2."
+  (interactive)
+  (code-review-section-show-level -2))
+
+(defun code-review-section-show-level-3 ()
+  "Show surrounding unseen sections up to level 3."
+  (interactive)
+  (code-review-section-show-level 3))
+
+(defun code-review-section-show-level-3-all ()
+  "Show all unseen sections up to level 3."
+  (interactive)
+  (code-review-section-show-level -3))
+
+(defun code-review-section-show-level-4 ()
+  "Show surrounding unseen sections up to level 4."
+  (interactive)
+  (code-review-section-show-level 4))
+
+(defun code-review-section-show-level-4-all ()
+  "Show all unseen sections up to level 4."
+  (interactive)
+  (code-review-section-show-level -4))
+
+;;; Keymap & Major Mode
+
+(defvar-keymap code-review-mode-map
+  :doc "Keymap for `code-review-mode'."
+  :parent magit-diff-mode-map
+  "s" #'code-review-toggle-seen
+  "p" #'code-review-toggle-pin
+  "P" #'code-review-toggle-pinned-only
+  "#" #'code-review-toggle-line-numbers
+  "K" #'code-review-move-file-up
+  "J" #'code-review-move-file-down
+  "R" #'code-review-reset-state
+  "<remap> <magit-section-cycle>"            #'code-review-section-cycle
+  "<remap> <magit-section-cycle-global>"     #'code-review-section-cycle-global
+  "<remap> <magit-section-show-children>"    #'code-review-section-show-children
+  "<remap> <magit-section-show-headings>"    #'code-review-section-show-headings
+  "<remap> <magit-section-show-level-1>"     #'code-review-section-show-level-1
+  "<remap> <magit-section-show-level-1-all>" #'code-review-section-show-level-1-all
+  "<remap> <magit-section-show-level-2>"     #'code-review-section-show-level-2
+  "<remap> <magit-section-show-level-2-all>" #'code-review-section-show-level-2-all
+  "<remap> <magit-section-show-level-3>"     #'code-review-section-show-level-3
+  "<remap> <magit-section-show-level-3-all>" #'code-review-section-show-level-3-all
+  "<remap> <magit-section-show-level-4>"     #'code-review-section-show-level-4
+  "<remap> <magit-section-show-level-4-all>" #'code-review-section-show-level-4-all)
+
+(define-derived-mode code-review-mode magit-diff-mode "Code-Review"
+  "Major mode for code review diffs derived from `magit-diff-mode'.
+
+\\{code-review-mode-map}"
+  :interactive nil
+  :group 'code-review
+  (unless code-review--state
+    (setq code-review--state (code-review-state--create)))
+  (setq code-review--show-line-numbers code-review-show-line-numbers)
+  (add-hook 'kill-buffer-hook #'code-review--persist-state nil t))
+
+(put 'code-review-mode 'magit-diff-default-arguments
+     '("--stat" "--no-ext-diff"))
+
+(cl-defmethod magit-buffer-value (&context (major-mode code-review-mode))
+  "Return buffer value identifying this `code-review-mode' buffer."
+  (list code-review--kind code-review--target magit-buffer-diff-files))
+
+;;; Buffer Setup & Refresh
+
+(defun code-review--insert-ordered-diff ()
+  "Insert and wash the diff ordered according to current `code-review--state'."
+  (unless (and code-review--reuse-cache code-review--raw-diff-cache)
+    (let ((raw (code-review-diff-fetch-raw
+                code-review--kind
+                code-review--target
+                magit-buffer-diff-args
+                magit-buffer-diff-files)))
+      (setq code-review--raw-diff-cache (code-review-diff-parse-raw raw))))
+  (let* ((state code-review--state)
+         (ordered (code-review-diff-order-blocks
+                   code-review--raw-diff-cache
+                   (code-review-state-pinned state)
+                   (code-review-state-file-order state)
+                   code-review--pinned-buffer-p)))
+    (if (string-empty-p (string-trim ordered))
+        (insert (propertize (if code-review--pinned-buffer-p
+                                "No pinned files or hunks.\n"
+                              "No changes.\n")
+                            'face 'shadow))
+      (let ((beg (point)))
+        (insert ordered)
+        (goto-char beg)
+        (magit-diff-wash-diffs magit-buffer-diff-args)))))
+
+(defun code-review-refresh-buffer ()
+  "Refresh the current `code-review-mode' buffer."
+  (code-review--ensure-state)
+  (code-review--update-header-line)
+  (pcase code-review--kind
+    ('commit
+     (setq magit-buffer-revision-oid (magit-commit-oid magit-buffer-revision))
+     (magit-insert-section (commitbuf)
+       (unless code-review--pinned-buffer-p
+         (magit-insert-revision-headers)
+         (magit-insert-revision-message))
+       (code-review--insert-ordered-diff)))
+    (_
+     (setq magit-buffer-diff-range-oids
+           (and magit-buffer-diff-range
+                (magit-hash-range magit-buffer-diff-range)))
+     (magit-insert-section (diffbuf)
+       (code-review--insert-ordered-diff))))
+  (code-review--apply-seen-state)
+  (code-review--apply-pin-overlays)
+  (if code-review--show-line-numbers
+      (code-review-diff-apply-line-numbers)
+    (code-review-diff-clear-line-numbers))
+  (if code-review--pinned-only
+      (code-review--apply-pin-filter-overlays)
+    (code-review--clear-pin-filter-overlays)))
+
+(defun code-review--setup-buffer (kind target args files &optional locked)
+  "Create or refresh a `code-review-mode' buffer for KIND and TARGET."
+  (require 'magit)
+  (let ((range (if (eq kind 'commit)
+                   (format "%s^..%s" target target)
+                 target))
+        (rev (and (eq kind 'commit) target)))
+    (magit-setup-buffer #'code-review-mode locked
+      (code-review--kind kind)
+      (code-review--target target)
+      (magit-buffer-revision rev)
+      (magit-buffer-diff-range range)
+      (magit-buffer-diff-typearg nil)
+      (magit-buffer-diff-type 'committed)
+      (magit-buffer-diff-args (or args '("--stat" "--no-ext-diff")))
+      (magit-buffer-diff-files files)
+      (magit-buffer-diff-files-suspended nil))))
+
+;;; Entry Commands & Magit Integration
+
+;;;###autoload
+(defun code-review-diff-range (rev-or-range &optional args files)
+  "Open a `code-review-mode' buffer for REV-OR-RANGE.
+When called interactively from Magit, uses the active region or prompts
+using `magit-diff-read-range-or-commit'."
+  (interactive (cons (magit-diff-read-range-or-commit "Review diff for range"
+                                                      nil current-prefix-arg)
+                     (magit-diff-arguments)))
+  (code-review--setup-buffer 'range rev-or-range args files))
+
+;;;###autoload
+(defun code-review-show-commit (rev &optional args files)
+  "Open a `code-review-mode' buffer for single commit REV.
+Uses the commit at point in Magit buffers, or prompts with prefix arg."
+  (interactive
+   (pcase-let* ((atpoint (or (magit-thing-at-point 'git-revision t)
+                             (magit-branch-or-commit-at-point)))
+                (`(,args ,files) (magit-diff-arguments 'code-review-mode)))
+     (list (or (and (not current-prefix-arg) atpoint)
+               (magit-read-branch-or-commit "Review commit" atpoint))
+           args
+           files)))
+  (magit-with-toplevel
+    (unless (magit-commit-oid rev t)
+      (user-error "%s cannot be dereferenced as a commit" rev))
+    (code-review--setup-buffer 'commit rev args files)))
+
+;;;###autoload
+(defun code-review-setup-magit-integration ()
+  "Register `code-review-mode' commands in Magit's `magit-diff' transient."
+  (with-eval-after-load 'magit-diff
+    (unless (ignore-errors (transient-get-suffix 'magit-diff "R"))
+      (transient-append-suffix 'magit-diff "r"
+        '("R" "Review range" code-review-diff-range)))
+    (unless (ignore-errors (transient-get-suffix 'magit-diff "C"))
+      (transient-append-suffix 'magit-diff "c"
+        '("C" "Review commit" code-review-show-commit)))))
+
+;;; Evil Integration
+
+(defun code-review--setup-evil ()
+  "Configure Evil initial state and keybindings for `code-review-mode'."
+  (when (fboundp 'evil-set-initial-state)
+    (let ((state (if (boundp 'evil-collection-magit-state)
+                     evil-collection-magit-state
+                   'normal)))
+      (evil-set-initial-state 'code-review-mode state)))
+  (when (fboundp 'evil-define-key*)
+    (evil-define-key* '(normal motion visual) code-review-mode-map
+      "s"  #'code-review-toggle-seen
+      "p"  #'code-review-toggle-pin
+      "P"  #'code-review-toggle-pinned-only
+      "#"  #'code-review-toggle-line-numbers
+      "K"  #'code-review-move-file-up
+      "J"  #'code-review-move-file-down
+      "R"  #'code-review-reset-state
+      "z"  nil
+      "za" #'magit-section-toggle
+      "zo" #'magit-section-show
+      "zc" #'magit-section-hide
+      "zC" #'magit-section-hide-children
+      "zO" #'code-review-section-show-children
+      "zr" #'code-review-section-show-level-4-all
+      "zm" #'code-review-section-show-level-1-all
+      "z1" #'code-review-section-show-level-1-all
+      "z2" #'code-review-section-show-level-2-all
+      "z3" #'code-review-section-show-level-3-all
+      "z4" #'code-review-section-show-level-4-all)))
+
+(with-eval-after-load 'evil
+  (code-review--setup-evil))
+
+(provide 'code-review-mode)
+;;; code-review-mode.el ends here

@@ -1,0 +1,573 @@
+;;; code-review-mode-tests.el --- ERT tests for code-review-mode -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Run via:
+;;   emacs --batch -L /path/to/code-review-mode ... -l code-review-mode-tests.el -f ert-run-tests-batch-and-exit
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'code-review-mode)
+
+(defconst code-review-test--sample-diff
+  "diff --git alpha.txt alpha.txt
+index 1111111..2222222 100644
+--- alpha.txt
++++ alpha.txt
+@@ -1,3 +1,4 @@
+ line1
+-line2
++line2-modified
++line2b
+ line3
+@@ -10,3 +11,3 @@
+ ten
+-eleven
++eleven-new
+ twelve
+diff --git beta.txt beta.txt
+index 3333333..4444444 100644
+--- beta.txt
++++ beta.txt
+@@ -1,2 +1,3 @@
+ foo
++bar
+ baz
+"
+  "Sample unified diff (--no-prefix format, as produced by Magit).")
+
+(defun code-review-test--with-washed-buffer (diff-text fn)
+  "Create a `code-review-mode' buffer washed from DIFF-TEXT and call FN."
+  (let ((code-review-state-file nil))
+    (with-temp-buffer
+      (code-review-mode)
+      (setq code-review--kind 'range
+            code-review--target "HEAD~1..HEAD"
+            magit-buffer-diff-range nil
+            magit-buffer-diff-args '("--no-ext-diff")
+            code-review--raw-diff-cache (code-review-diff-parse-raw diff-text))
+      (let ((code-review--reuse-cache t))
+        (magit-refresh-buffer))
+      (goto-char (point-min))
+      (funcall fn))))
+
+(defun code-review-test--find-file-sections ()
+  "Return all diff file sections in current buffer."
+  (let (res)
+    (code-review--walk-sections
+     magit-root-section
+     (lambda (sec)
+       (when (code-review--diff-file-section-p sec)
+         (push sec res))))
+    (nreverse res)))
+
+(defun code-review-test--find-hunk-sections (&optional file-sec)
+  "Return all hunk sections under FILE-SEC or root."
+  (let (res)
+    (code-review--walk-sections
+     (or file-sec magit-root-section)
+     (lambda (sec)
+       (when (code-review--hunk-section-p sec)
+         (push sec res))))
+    (nreverse res)))
+
+;;; Iteration 1 Tests: Section Keys, Seen Protection, Bulk Expand, Git Repo
+
+(ert-deftest code-review-test-section-keys ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((files (code-review-test--find-file-sections))
+            (alpha (nth 0 files))
+            (beta (nth 1 files))
+            (alpha-hunks (code-review-test--find-hunk-sections alpha)))
+       (should (= (length files) 2))
+       (should (equal (code-review-section-key alpha) '(file . "alpha.txt")))
+       (should (equal (code-review-section-key beta) '(file . "beta.txt")))
+       (should (= (length alpha-hunks) 2))
+       (should (equal (code-review-section-key (nth 0 alpha-hunks))
+                      '(hunk "alpha.txt" (1 3) (1 4))))
+       (should (equal (code-review-section-key (nth 1 alpha-hunks))
+                      '(hunk "alpha.txt" (10 3) (11 3))))))))
+
+(ert-deftest code-review-test-toggle-seen-and-bulk-expand-file ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((files (code-review-test--find-file-sections))
+            (alpha (nth 0 files))
+            (beta (nth 1 files)))
+       ;; Mark alpha as seen -> hides alpha
+       (goto-char (oref alpha start))
+       (code-review-toggle-seen)
+       (should (code-review--section-seen-p alpha))
+       (should (oref alpha hidden))
+       (should-not (code-review--section-seen-p beta))
+
+       ;; Collapse beta too, then run bulk expand commands
+       (magit-section-hide beta)
+       (should (oref beta hidden))
+
+       ;; show-level-4-all (zr / M-4) must expand beta but leave alpha hidden
+       (code-review-section-show-level-4-all)
+       (should (oref alpha hidden))
+       (should-not (oref beta hidden))
+
+       ;; Hide beta and test cycle-global (<backtab>)
+       (magit-section-hide beta)
+       (code-review-section-cycle-global)
+       (should (oref alpha hidden))
+       (should-not (oref beta hidden))
+
+       ;; Next cycle-global collapses beta since all unseen sections are open
+       (code-review-section-cycle-global)
+       (should (oref alpha hidden))
+       (should (oref beta hidden))
+
+       ;; Explicit single-section toggle still opens seen alpha
+       (goto-char (oref alpha start))
+       (magit-section-toggle alpha)
+       (should-not (oref alpha hidden))
+       (should (code-review--section-seen-p alpha))
+
+       ;; Toggling seen off unmarks alpha
+       (goto-char (oref alpha start))
+       (code-review-toggle-seen)
+       (should-not (code-review--section-seen-p alpha))))))
+
+(ert-deftest code-review-test-toggle-seen-hunk-stays-collapsed ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((alpha (car (code-review-test--find-file-sections)))
+            (hunks (code-review-test--find-hunk-sections alpha))
+            (h1 (nth 0 hunks))
+            (h2 (nth 1 hunks)))
+       ;; Mark hunk 1 seen
+       (goto-char (oref h1 start))
+       (code-review-toggle-seen)
+       (should (code-review--section-seen-p h1))
+       (should (oref h1 hidden))
+       (should-not (oref h2 hidden))
+
+       ;; Hide hunk 2 and bulk-expand children of alpha
+       (magit-section-hide h2)
+       (code-review-section-show-children alpha)
+       (should (oref h1 hidden))
+       (should-not (oref h2 hidden))
+
+       ;; Collapse whole file and bulk-expand all levels
+       (magit-section-hide alpha)
+       (code-review-section-show-level-4-all)
+       (should-not (oref alpha hidden))
+       (should (oref h1 hidden))
+       (should-not (oref h2 hidden))
+
+       ;; Explicit expand on h1 opens h1
+       (magit-section-toggle h1)
+       (should-not (oref h1 hidden))))))
+
+(ert-deftest code-review-test-remaps-present ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (should (eq (command-remapping 'magit-section-cycle-global)
+                 'code-review-section-cycle-global))
+     (should (eq (command-remapping 'magit-section-show-level-4-all)
+                 'code-review-section-show-level-4-all))
+     (should (eq (command-remapping 'magit-section-show-children)
+                 'code-review-section-show-children)))))
+
+(ert-deftest code-review-test-real-git-repo-commit-and-range ()
+  (let ((dir (make-temp-file "code-review-repo-" t)))
+    (unwind-protect
+        (let ((default-directory (file-name-as-directory dir)))
+          (call-process "git" nil nil nil "init" "-b" "main")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (with-temp-file (expand-file-name "a.txt" dir)
+            (insert "one\ntwo\nthree\n"))
+          (call-process "git" nil nil nil "add" "a.txt")
+          (call-process "git" nil nil nil "commit" "-m" "Initial commit")
+          (with-temp-file (expand-file-name "a.txt" dir)
+            (insert "one\ntwo-changed\nthree\n"))
+          (with-temp-file (expand-file-name "b.txt" dir)
+            (insert "hello\n"))
+          (call-process "git" nil nil nil "add" "a.txt" "b.txt")
+          (call-process "git" nil nil nil "commit" "-m" "Second commit")
+
+          ;; Open single commit in code-review-mode
+          (let ((code-review-state-file nil)
+                (magit-display-buffer-function
+                 #'magit-display-buffer-same-window-except-diff-v1))
+            (let ((buf (code-review-show-commit "HEAD")))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (should (eq major-mode 'code-review-mode))
+                    (should (eq code-review--kind 'commit))
+                    (should (= (length (code-review-test--find-file-sections)) 2)))
+                (when (buffer-live-p buf) (kill-buffer buf))))
+
+            ;; Open range HEAD~1..HEAD in code-review-mode
+            (let ((buf (code-review-diff-range "HEAD~1..HEAD")))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (should (eq major-mode 'code-review-mode))
+                    (should (eq code-review--kind 'range))
+                    (should (= (length (code-review-test--find-file-sections)) 2)))
+                (when (buffer-live-p buf) (kill-buffer buf))))))
+      (delete-directory dir t))))
+
+;;; Iteration 2 Tests: Source File Line Numbers
+
+(defun code-review-test--line-number-labels ()
+  "Return ordered list of `before-string' labels for line-number overlays."
+  (let* ((ovs (seq-filter (lambda (ov) (overlay-get ov 'code-review-line-number))
+                          (overlays-in (point-min) (point-max))))
+         (sorted (sort ovs (lambda (a b) (< (overlay-start a) (overlay-start b))))))
+    (mapcar (lambda (ov) (substring-no-properties (overlay-get ov 'before-string)))
+            sorted)))
+
+(ert-deftest code-review-test-line-numbers-computation-and-toggle ()
+  (let ((diff "diff --git num.txt num.txt
+index 1111111..2222222 100644
+--- num.txt
++++ num.txt
+@@ -5,3 +5,4 @@
+ ctx1
+-old6
++new6
++new7
+ ctx2
+\\ No newline at end of file
+"))
+    (code-review-test--with-washed-buffer
+     diff
+     (lambda ()
+       (code-review-diff-apply-line-numbers)
+       (should (equal (code-review-test--line-number-labels)
+                      '("  5   5 "
+                        "  6     "
+                        "      6 "
+                        "      7 "
+                        "  7   8 "
+                        "        ")))
+       ;; Toggling off clears all overlays
+       (setq code-review--show-line-numbers t)
+       (code-review-toggle-line-numbers)
+       (should-not code-review--show-line-numbers)
+       (should (null (code-review-test--line-number-labels)))
+       ;; Toggling back on restores them
+       (code-review-toggle-line-numbers)
+       (should code-review--show-line-numbers)
+       (should (= (length (code-review-test--line-number-labels)) 6))))))
+
+(ert-deftest code-review-test-line-numbers-single-line-range ()
+  (let ((diff "diff --git single.txt single.txt
+new file mode 100644
+--- /dev/null
++++ single.txt
+@@ -0,0 +1 @@
++only line
+"))
+    (code-review-test--with-washed-buffer
+     diff
+     (lambda ()
+       (code-review-diff-apply-line-numbers)
+       (should (equal (code-review-test--line-number-labels)
+                      '("      1 ")))))))
+
+;;; Iteration 3 Tests: Raw Diff Splitting, Reordering, Pinning, Pinned Views
+
+(defconst code-review-test--three-file-diff
+  "diff --git alpha.txt alpha.txt
+index 1111111..2222222 100644
+--- alpha.txt
++++ alpha.txt
+@@ -1,2 +1,3 @@
+ a1
++a2
+ a3
+@@ -20,2 +21,3 @@
+ a20
++a21
+ a22
+diff --git beta.txt beta.txt
+index 3333333..4444444 100644
+--- beta.txt
++++ beta.txt
+@@ -1,2 +1,3 @@
+ b1
++b2
+ b3
+diff --git gamma.txt gamma.txt
+index 5555555..6666666 100644
+--- gamma.txt
++++ gamma.txt
+@@ -1,2 +1,3 @@
+ g1
++g2
+ g3
+"
+  "Three-file diff fixture for reordering and pinning tests.")
+
+(defun code-review-test--file-names ()
+  "Return ordered list of diff file paths currently rendered in buffer."
+  (mapcar (lambda (s) (oref s value)) (code-review-test--find-file-sections)))
+
+(ert-deftest code-review-test-parse-raw-special-files ()
+  (let* ((raw "preamble stat line\n\
+diff --git old name.txt new name.txt
+similarity index 100%
+rename from old name.txt
+rename to new name.txt
+diff --git gone.txt gone.txt
+deleted file mode 100644
+index 1111111..0000000
+--- gone.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-bye
+diff --git pic.png pic.png
+index 1111111..2222222 100644
+Binary files pic.png and pic.png differ
+")
+         (parsed (code-review-diff-parse-raw raw))
+         (files (code-review-diff-parsed-files parsed)))
+    (should (equal (code-review-diff-parsed-preamble parsed) "preamble stat line\n"))
+    (should (equal (mapcar #'code-review-diff-file-block-path files)
+                   '("new name.txt" "gone.txt" "pic.png")))
+    (should (= (length (code-review-diff-file-block-hunks (nth 0 files))) 0))
+    (should (= (length (code-review-diff-file-block-hunks (nth 1 files))) 1))
+    (should (= (length (code-review-diff-file-block-hunks (nth 2 files))) 0))
+    ;; Round-trip with empty pin/order preserves exact raw diff
+    (should (equal (code-review-diff-order-blocks parsed nil nil) raw))))
+
+(ert-deftest code-review-test-move-file-up-and-down ()
+  (code-review-test--with-washed-buffer
+   code-review-test--three-file-diff
+   (lambda ()
+     (should (equal (code-review-test--file-names)
+                    '("alpha.txt" "beta.txt" "gamma.txt")))
+     ;; Move alpha.txt down -> beta, alpha, gamma
+     (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
+     (code-review-move-file-down)
+     (should (equal (code-review-test--file-names)
+                    '("beta.txt" "alpha.txt" "gamma.txt")))
+     (should (equal (oref (code-review--current-file-section) value) "alpha.txt"))
+     ;; Move alpha.txt down again -> beta, gamma, alpha
+     (code-review-move-file-down)
+     (should (equal (code-review-test--file-names)
+                    '("beta.txt" "gamma.txt" "alpha.txt")))
+     ;; Move alpha.txt up -> beta, alpha, gamma
+     (code-review-move-file-up)
+     (should (equal (code-review-test--file-names)
+                    '("beta.txt" "alpha.txt" "gamma.txt"))))))
+
+(ert-deftest code-review-test-pin-file-and-hunk ()
+  (code-review-test--with-washed-buffer
+   code-review-test--three-file-diff
+   (lambda ()
+     ;; Pin gamma.txt -> moves to first place
+     (let ((gamma (nth 2 (code-review-test--find-file-sections))))
+       (goto-char (oref gamma start))
+       (code-review-toggle-pin))
+     (should (equal (code-review-test--file-names)
+                    '("gamma.txt" "alpha.txt" "beta.txt")))
+
+     ;; Pin second hunk of alpha.txt -> hunk moves to #1 in alpha.txt
+     ;; and alpha.txt stays ahead of unpinned beta.txt (right after pinned gamma.txt)
+     (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
+            (hunks (code-review-test--find-hunk-sections alpha))
+            (h2 (nth 1 hunks)))
+       (should (equal (oref h2 from-range) '(20 2)))
+       (goto-char (oref h2 start))
+       (code-review-toggle-pin))
+     (should (equal (code-review-test--file-names)
+                    '("gamma.txt" "alpha.txt" "beta.txt")))
+     (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
+            (hunks (code-review-test--find-hunk-sections alpha)))
+       (should (equal (oref (nth 0 hunks) from-range) '(20 2)))
+       (should (equal (oref (nth 1 hunks) from-range) '(1 2))))
+
+     ;; Pin beta.txt -> moves to #1 ahead of gamma.txt
+     (let ((beta (nth 2 (code-review-test--find-file-sections))))
+       (goto-char (oref beta start))
+       (code-review-toggle-pin))
+     (should (equal (code-review-test--file-names)
+                    '("beta.txt" "gamma.txt" "alpha.txt"))))))
+
+(ert-deftest code-review-test-pinned-only-overlay-filter ()
+  (let ((code-review-pinned-view-style 'overlay))
+    (code-review-test--with-washed-buffer
+     code-review-test--three-file-diff
+     (lambda ()
+       ;; Pin second hunk of alpha.txt only
+       (let* ((alpha (nth 0 (code-review-test--find-file-sections)))
+              (h2 (nth 1 (code-review-test--find-hunk-sections alpha))))
+         (goto-char (oref h2 start))
+         (code-review-toggle-pin))
+       ;; Enable overlay filter
+       (code-review-toggle-pinned-only)
+       (should code-review--pinned-only)
+       (should (memq 'code-review-pin-filter buffer-invisibility-spec))
+       (let* ((files (code-review-test--find-file-sections))
+              (alpha (nth 0 files))
+              (beta (nth 1 files))
+              (gamma (nth 2 files))
+              (alpha-hunks (code-review-test--find-hunk-sections alpha)))
+         ;; alpha heading visible, pinned hunk (now #0) visible, unpinned hunk (#1) hidden
+         (should-not (invisible-p (oref alpha start)))
+         (should-not (invisible-p (oref (nth 0 alpha-hunks) start)))
+         (should (invisible-p (oref (nth 1 alpha-hunks) start)))
+         (should (eq (get-char-property (oref (nth 1 alpha-hunks) start) 'invisible)
+                     'code-review-pin-filter))
+         ;; beta and gamma completely hidden
+         (should (invisible-p (oref beta start)))
+         (should (invisible-p (oref gamma start))))
+       ;; Toggle off restores visibility
+       (code-review-toggle-pinned-only)
+       (should-not code-review--pinned-only)
+       (should-not (memq 'code-review-pin-filter buffer-invisibility-spec))))))
+
+(ert-deftest code-review-test-pinned-only-separate-buffer ()
+  (let ((code-review-pinned-view-style 'buffer))
+    (code-review-test--with-washed-buffer
+     code-review-test--three-file-diff
+     (lambda ()
+       ;; Pin gamma.txt and second hunk of alpha.txt
+       (goto-char (oref (nth 2 (code-review-test--find-file-sections)) start))
+       (code-review-toggle-pin)
+       (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
+              (h2 (nth 1 (code-review-test--find-hunk-sections alpha))))
+         (goto-char (oref h2 start))
+         (code-review-toggle-pin))
+       (let ((pinned-buf (save-window-excursion (code-review-toggle-pinned-only))))
+         (unwind-protect
+             (with-current-buffer pinned-buf
+               (should code-review--pinned-buffer-p)
+               ;; Only gamma.txt and alpha.txt appear (beta.txt excluded)
+               (should (equal (code-review-test--file-names)
+                              '("gamma.txt" "alpha.txt")))
+               ;; alpha.txt only contains its single pinned hunk
+               (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
+                      (hunks (code-review-test--find-hunk-sections alpha)))
+                 (should (= (length hunks) 1))
+                 (should (equal (oref (car hunks) from-range) '(20 2))))
+               ;; Unpinning gamma.txt in companion buffer updates shared state & removes it
+               (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
+               (code-review-toggle-pin)
+               (should (equal (code-review-test--file-names) '("alpha.txt"))))
+           (when (buffer-live-p pinned-buf)
+             (kill-buffer pinned-buf))))))))
+
+;;; Iteration 4 Tests: State Persistence, Canonical Keys, LRU Pruning
+
+(ert-deftest code-review-test-state-roundtrip-and-lru ()
+  (let* ((tmp-dir (make-temp-file "code-review-state-" t))
+         (code-review-state-file (expand-file-name "state.eld" tmp-dir))
+         (code-review-state-max-entries 2))
+    (unwind-protect
+        (let ((k1 '("/repo" commit "1111"))
+              (k2 '("/repo" commit "2222"))
+              (k3 '("/repo" commit "3333"))
+              (s1 (code-review-state--create
+                   :seen '((file . "a.txt"))
+                   :pinned '((hunk "b.txt" (1 2) (1 3)))
+                   :file-order '("b.txt" "a.txt"))))
+          ;; Round-trip save & load
+          (code-review-state-save k1 s1)
+          (let ((loaded (code-review-state-load k1)))
+            (should (equal (code-review-state-seen loaded) '((file . "a.txt"))))
+            (should (equal (code-review-state-pinned loaded) '((hunk "b.txt" (1 2) (1 3)))))
+            (should (equal (code-review-state-file-order loaded) '("b.txt" "a.txt"))))
+
+          ;; LRU pruning keeps 2 most recent entries
+          (code-review-state--write-store
+           (list (cons k1 (list :seen '((file . "a.txt")) :updated-at 100.0))
+                 (cons k2 (list :seen '((file . "b.txt")) :updated-at 300.0))
+                 (cons k3 (list :seen '((file . "c.txt")) :updated-at 200.0))))
+          (let ((store (code-review-state--read-store)))
+            (should (= (length store) 2))
+            (should (assoc k2 store))
+            (should (assoc k3 store))
+            (should-not (assoc k1 store)))
+
+          ;; Saving empty state removes key
+          (code-review-state-save k2 (code-review-state--create))
+          (should-not (assoc k2 (code-review-state--read-store))))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest code-review-test-persistence-across-sessions-and-ref-aliases ()
+  (let* ((dir (make-temp-file "code-review-persist-repo-" t))
+         (state-dir (make-temp-file "code-review-persist-state-" t))
+         (code-review-state-file (expand-file-name "state.eld" state-dir)))
+    (unwind-protect
+        (let ((default-directory (file-name-as-directory dir))
+              (magit-display-buffer-function
+               #'magit-display-buffer-same-window-except-diff-v1))
+          (call-process "git" nil nil nil "init" "-b" "main")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a\n"))
+          (with-temp-file (expand-file-name "b.txt" dir) (insert "b\n"))
+          (with-temp-file (expand-file-name "c.txt" dir) (insert "c\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Init")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a2\n"))
+          (with-temp-file (expand-file-name "b.txt" dir) (insert "b2\n"))
+          (with-temp-file (expand-file-name "c.txt" dir) (insert "c2\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Change all three")
+
+          (let ((head-oid (magit-rev-parse "HEAD"))
+                (parent-oid (magit-rev-parse "HEAD~1")))
+            ;; Canonical keys match across ref aliases
+            (should (equal (code-review-state-canonical-key 'commit "HEAD")
+                           (code-review-state-canonical-key 'commit "main")))
+            (should (equal (code-review-state-canonical-key 'commit "HEAD")
+                           (code-review-state-canonical-key 'commit head-oid)))
+            (should (equal (code-review-state-canonical-key 'range "HEAD~1..HEAD")
+                           (code-review-state-canonical-key
+                            'range (format "%s..%s" parent-oid head-oid))))
+
+            ;; Session 1: open via "HEAD", mark a.txt seen, pin c.txt, kill buffer
+            (let ((buf (code-review-show-commit "HEAD")))
+              (with-current-buffer buf
+                (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
+                (code-review-toggle-seen) ; a.txt seen
+                (let ((c-sec (cl-find "c.txt" (code-review-test--find-file-sections)
+                                      :key (lambda (s) (oref s value)) :test #'equal)))
+                  (goto-char (oref c-sec start))
+                  (code-review-toggle-pin))) ; c.txt pinned to top
+              (kill-buffer buf))
+
+            ;; Session 2: reopen via full OID -> state restored automatically
+            (with-temp-buffer
+              (setq default-directory (file-name-as-directory dir))
+              (let ((buf (code-review-show-commit head-oid)))
+                (unwind-protect
+                    (with-current-buffer buf
+                      (should (equal (code-review-test--file-names)
+                                     '("c.txt" "a.txt" "b.txt")))
+                      (let ((a-sec (cl-find "a.txt" (code-review-test--find-file-sections)
+                                            :key (lambda (s) (oref s value)) :test #'equal))
+                            (c-sec (cl-find "c.txt" (code-review-test--find-file-sections)
+                                            :key (lambda (s) (oref s value)) :test #'equal)))
+                        (should (code-review--section-seen-p a-sec))
+                        (should (oref a-sec hidden))
+                        (should (code-review--section-pinned-p c-sec)))
+                      ;; Reset state clears persistence and restores default order
+                      (code-review-reset-state)
+                      (should (equal (code-review-test--file-names)
+                                     '("a.txt" "b.txt" "c.txt")))
+                      (should (code-review-state-empty-p
+                               (code-review-state-load code-review--review-key))))
+                  (when (buffer-live-p buf) (kill-buffer buf)))))))
+      (delete-directory dir t)
+      (delete-directory state-dir t))))
+
+(provide 'code-review-mode-tests)
+;;; code-review-mode-tests.el ends here
