@@ -302,6 +302,42 @@ If PINNED-ONLY is non-nil, include only pinned files and pinned hunks."
   "Remove all source line-number overlays in the current buffer."
   (remove-overlays nil nil 'code-review-line-number t))
 
+(defun code-review-diff-walk-hunk-lines (root-section fn)
+  "Walk every diff line of every non-combined hunk under ROOT-SECTION.
+Calls (FN FILE-PATH OLD-LINE NEW-LINE LINE-TYPE BOL EOL) where:
+- FILE-PATH is the parent file section's path string
+- OLD-LINE is the 1-based old line number (nil on add/no-newline)
+- NEW-LINE is the 1-based new line number (nil on del/no-newline)
+- LINE-TYPE is `add', `del', `context', or `no-newline'
+- BOL and EOL are the line's start and end positions."
+  (when root-section
+    (let ((hunks (code-review-diff--collect-hunks root-section)))
+      (save-excursion
+        (dolist (hunk hunks)
+          (let* ((parent (oref hunk parent))
+                 (file-path (and parent (oref parent value)))
+                 (content (oref hunk content))
+                 (end (oref hunk end))
+                 (old-line (car (oref hunk from-range)))
+                 (new-line (car (oref hunk to-range))))
+            (when (and content end (< content end))
+              (goto-char content)
+              (while (< (point) end)
+                (let* ((bol (point))
+                       (eol (pos-eol))
+                       (ch (char-after bol)))
+                  (pcase ch
+                    (?+ (funcall fn file-path nil new-line 'add bol eol)
+                        (setq new-line (1+ new-line)))
+                    (?- (funcall fn file-path old-line nil 'del bol eol)
+                        (setq old-line (1+ old-line)))
+                    (?\s (funcall fn file-path old-line new-line 'context bol eol)
+                         (setq old-line (1+ old-line)
+                               new-line (1+ new-line)))
+                    (?\\ (funcall fn file-path nil nil 'no-newline bol eol))
+                    (_ nil)))
+                (forward-line 1)))))))))
+
 (defun code-review-diff-apply-line-numbers ()
   "Render old/new source line-number overlays on all diff hunks in buffer."
   (code-review-diff-clear-line-numbers)
@@ -313,34 +349,21 @@ If PINNED-ONLY is non-nil, include only pinned files and pinned hunks."
            (fmt-old  (format "%%%dd %%%ds " width width))
            (fmt-new  (format "%%%ds %%%dd " width width))
            (blank    (format "%%%ds %%%ds " width width)))
-      (save-excursion
-        (dolist (hunk hunks)
-          (let* ((content (oref hunk content))
-                 (end (oref hunk end))
-                 (old-line (car (oref hunk from-range)))
-                 (new-line (car (oref hunk to-range))))
-            (when (and content end (< content end))
-              (goto-char content)
-              (while (< (point) end)
-                (let* ((bol (point))
-                       (ch (char-after bol))
-                       (label
-                        (pcase ch
-                          (?+ (prog1 (format fmt-new "" new-line)
-                                (setq new-line (1+ new-line))))
-                          (?- (prog1 (format fmt-old old-line "")
-                                (setq old-line (1+ old-line))))
-                          (?\s (prog1 (format fmt-both old-line new-line)
-                                 (setq old-line (1+ old-line)
-                                       new-line (1+ new-line))))
-                          (?\\ (format blank "" ""))
-                          (_ nil))))
-                  (when label
-                    (let ((ov (make-overlay bol bol)))
-                      (overlay-put ov 'code-review-line-number t)
-                      (overlay-put ov 'before-string
-                                   (propertize label 'face 'code-review-line-number)))))
-                (forward-line 1)))))))))
+      (code-review-diff-walk-hunk-lines
+       magit-root-section
+       (lambda (_file old-line new-line line-type bol _eol)
+         (let ((label
+                (pcase line-type
+                  ('add (format fmt-new "" new-line))
+                  ('del (format fmt-old old-line ""))
+                  ('context (format fmt-both old-line new-line))
+                  ('no-newline (format blank "" ""))
+                  (_ nil))))
+           (when label
+             (let ((ov (make-overlay bol bol)))
+               (overlay-put ov 'code-review-line-number t)
+               (overlay-put ov 'before-string
+                            (propertize label 'face 'code-review-line-number))))))))))
 
 (provide 'code-review-diff)
 ;;; code-review-diff.el ends here

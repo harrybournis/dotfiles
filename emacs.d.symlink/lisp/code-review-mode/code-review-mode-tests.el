@@ -10,6 +10,8 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'code-review-mode)
+(require 'code-review-forge)
+(require 'code-review-forge-gitlab)
 
 (defconst code-review-test--sample-diff
   "diff --git alpha.txt alpha.txt
@@ -772,6 +774,314 @@ Binary files pic.png and pic.png differ
        (should (null (code-review-test--seen-badge-overlays)))
        (should (null (seq-filter (lambda (ov) (overlay-get ov 'code-review-pinned))
                                  (overlays-in (point-min) (point-max)))))))))
+
+;;; Forge Iteration 1 Tests: Multi-page JSON, GitLab Normalization, Error Handling
+
+(ert-deftest code-review-test-forge-parse-json-pages ()
+  ;; Empty input
+  (should (null (code-review-forge-parse-json-pages "")))
+  (should (null (code-review-forge-parse-json-pages "   \n ")))
+  ;; Single JSON object
+  (let ((obj (code-review-forge-parse-json-pages "{\"iid\": 42, \"title\": \"Fix\"}")))
+    (should (= (alist-get 'iid obj) 42))
+    (should (equal (alist-get 'title obj) "Fix")))
+  ;; Single JSON array
+  (should (= (length (code-review-forge-parse-json-pages "[{\"id\":1},{\"id\":2}]")) 2))
+  ;; Concatenated paginated arrays (glab api --paginate output)
+  (let ((merged (code-review-forge-parse-json-pages
+                 "[{\"id\":1}][{\"id\":2},{\"id\":3}]\n[{\"id\":4}]")))
+    (should (equal (mapcar (lambda (x) (alist-get 'id x)) merged)
+                   '(1 2 3 4)))))
+
+(ert-deftest code-review-test-gitlab-parse-mr-and-discussions ()
+  (let* ((mr-json "{\"iid\": 17, \"title\": \"Add feature\", \"state\": \"opened\",
+                    \"source_branch\": \"feat/x\", \"target_branch\": \"main\",
+                    \"web_url\": \"https://gitlab.example.com/g/p/-/merge_requests/17\",
+                    \"author\": {\"username\": \"alice\"},
+                    \"diff_refs\": {\"base_sha\": \"aaa\", \"start_sha\": \"bbb\", \"head_sha\": \"ccc\"}}")
+         (mr (code-review-forge-gitlab--parse-mr
+              (code-review-forge-parse-json-pages mr-json))))
+    (should (= (code-review-mr-id mr) 17))
+    (should (equal (code-review-mr-title mr) "Add feature"))
+    (should (equal (code-review-mr-author mr) "alice"))
+    (should (equal (code-review-mr-base-sha mr) "aaa"))
+    (should (equal (code-review-mr-head-sha mr) "ccc"))
+    (should (eq (code-review-mr-provider mr) 'gitlab)))
+
+  (let* ((disc-json
+          "[
+             {
+               \"id\": \"d-inline-add\",
+               \"notes\": [
+                 {
+                   \"id\": 1, \"system\": false, \"resolvable\": true, \"resolved\": false,
+                   \"author\": {\"username\": \"bob\"},
+                   \"body\": \"Looks great, small nit\",
+                   \"created_at\": \"2026-12-01T10:00:00Z\",
+                   \"position\": {
+                     \"position_type\": \"text\",
+                     \"old_path\": \"alpha.txt\", \"new_path\": \"alpha.txt\",
+                     \"old_line\": null, \"new_line\": 3
+                   }
+                 },
+                 {
+                   \"id\": 2, \"system\": false, \"resolvable\": true, \"resolved\": false,
+                   \"author\": {\"username\": \"alice\"},
+                   \"body\": \"Will fix!\",
+                   \"created_at\": \"2026-12-01T10:05:00Z\"
+                 }
+               ]
+             },
+             {
+               \"id\": \"d-system-only\",
+               \"notes\": [
+                 {\"id\": 3, \"system\": true, \"author\": {\"username\": \"alice\"}, \"body\": \"added 1 commit\"}
+               ]
+             },
+             {
+               \"id\": \"d-resolved\",
+               \"notes\": [
+                 {
+                   \"id\": 4, \"system\": false, \"resolvable\": true, \"resolved\": true,
+                   \"author\": {\"username\": \"carol\"},
+                   \"body\": \"Done\",
+                   \"position\": {
+                     \"position_type\": \"text\",
+                     \"old_path\": \"alpha.txt\", \"new_path\": \"alpha.txt\",
+                     \"old_line\": 2, \"new_line\": null
+                   }
+                 }
+               ]
+             },
+             {
+               \"id\": \"d-general\",
+               \"notes\": [
+                 {\"id\": 5, \"system\": false, \"resolvable\": false, \"resolved\": false,
+                  \"author\": {\"username\": \"dave\"}, \"body\": \"Overall LGTM\"}
+               ]
+             }
+           ]")
+         (code-review-show-system-notes nil)
+         (threads (code-review-forge-gitlab-parse-discussions
+                   (code-review-forge-parse-json-pages disc-json))))
+    ;; System-only discussion is filtered out
+    (should (= (length threads) 3))
+    (let ((t1 (nth 0 threads))
+          (t2 (nth 1 threads))
+          (t3 (nth 2 threads)))
+      (should (equal (code-review-thread-id t1) "d-inline-add"))
+      (should (eq (code-review-thread-kind t1) 'inline))
+      (should (equal (code-review-thread-new-path t1) "alpha.txt"))
+      (should (null (code-review-thread-old-line t1)))
+      (should (= (code-review-thread-new-line t1) 3))
+      (should (code-review-thread-resolvable-p t1))
+      (should-not (code-review-thread-resolved-p t1))
+      (should (= (length (code-review-thread-notes t1)) 2))
+      ;; Resolved deletion thread
+      (should (eq (code-review-thread-kind t2) 'inline))
+      (should (= (code-review-thread-old-line t2) 2))
+      (should (null (code-review-thread-new-line t2)))
+      (should (code-review-thread-resolved-p t2))
+      ;; General MR thread
+      (should (eq (code-review-thread-kind t3) 'general))
+      (should (equal (code-review-note-body (car (code-review-thread-notes t3)))
+                     "Overall LGTM")))))
+
+(ert-deftest code-review-test-forge-missing-executable-error ()
+  (let ((got-err nil))
+    (code-review-forge-run-async
+     "nonexistent-glab-binary-xyz" '("api" "version")
+     (lambda (_out err) (setq got-err err)))
+    (should (stringp got-err))
+    (should (string-search "not found" got-err))))
+
+;;; Forge Iteration 2 Tests: Inline Overlays, Sections, Navigation & MR Launcher
+
+(defun code-review-test--comment-overlays ()
+  "Return sorted list of inline review comment overlays in current buffer."
+  (let ((ovs (seq-filter (lambda (ov) (overlay-get ov 'code-review-comment))
+                         (overlays-in (point-min) (point-max)))))
+    (sort ovs (lambda (a b) (< (overlay-start a) (overlay-start b))))))
+
+(defun code-review-test--sample-threads ()
+  "Return mixed inline (add/del/context/outdated/resolved) and general threads."
+  (list
+   ;; General MR comment
+   (code-review-thread--create
+    :id "t-gen" :kind 'general
+    :notes (list (code-review-note--create
+                  :id 1 :author "dave" :body "General MR note"
+                  :created-at "2026-12-01T10:00:00Z")))
+   ;; Inline on deleted line 2 of alpha.txt (-line2), resolved
+   (code-review-thread--create
+    :id "t-del" :kind 'inline
+    :old-path "alpha.txt" :new-path "alpha.txt"
+    :old-line 2 :new-line nil
+    :resolvable-p t :resolved-p t
+    :notes (list (code-review-note--create
+                  :id 2 :author "carol" :body "Why delete line2?"
+                  :created-at "2026-12-01T10:01:00Z")))
+   ;; Inline on added line 3 of alpha.txt (+line2b), unresolved with reply
+   (code-review-thread--create
+    :id "t-add" :kind 'inline
+    :old-path "alpha.txt" :new-path "alpha.txt"
+    :old-line nil :new-line 3
+    :resolvable-p t :resolved-p nil
+    :notes (list (code-review-note--create
+                  :id 3 :author "bob" :body "Check line2b edge case"
+                  :created-at "2026-12-01T10:02:00Z")
+                 (code-review-note--create
+                  :id 4 :author "alice" :body "Good catch, fixed!"
+                  :created-at "2026-12-01T10:03:00Z")))
+   ;; Inline on context line 1 of beta.txt ( foo)
+   (code-review-thread--create
+    :id "t-ctx" :kind 'inline
+    :old-path "beta.txt" :new-path "beta.txt"
+    :old-line 1 :new-line 1
+    :resolvable-p t :resolved-p nil
+    :notes (list (code-review-note--create
+                  :id 5 :author "eve" :body "Context comment on foo"
+                  :created-at "2026-12-01T10:04:00Z")))
+   ;; Outdated inline comment on a file/line not in this diff
+   (code-review-thread--create
+    :id "t-outdated" :kind 'inline
+    :old-path "missing.txt" :new-path "missing.txt"
+    :old-line nil :new-line 99
+    :resolvable-p t :resolved-p nil
+    :notes (list (code-review-note--create
+                  :id 6 :author "frank" :body "Stale thread body"
+                  :created-at "2026-12-01T10:05:00Z")))))
+
+(ert-deftest code-review-test-inline-comments-and-sections ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (setq code-review--threads (code-review-test--sample-threads))
+     (code-review--rerender-from-cache)
+     ;; 3 matched inline overlays: -line2, +line2b, context foo
+     (let ((ovs (code-review-test--comment-overlays)))
+       (should (= (length ovs) 3))
+       ;; Verify each overlay is anchored to the exact expected diff line
+       (let ((anchored-lines
+              (mapcar (lambda (ov)
+                        (save-excursion
+                          (goto-char (overlay-start ov))
+                          (buffer-substring-no-properties (pos-bol) (pos-eol))))
+                      ovs)))
+         (should (equal anchored-lines '("-line2" "+line2b" " foo"))))
+       ;; Default resolved mode is 'collapsed -> 1-line summary for -line2
+       (let ((res-str (substring-no-properties (overlay-get (nth 0 ovs) 'after-string))))
+         (should (string-search "[resolved]" res-str))
+         (should-not (string-search "┌─" res-str)))
+       ;; Unresolved thread with reply shows full box and reply
+       (let ((add-str (substring-no-properties (overlay-get (nth 1 ovs) 'after-string))))
+         (should (string-search "@bob" add-str))
+         (should (string-search "@alice" add-str))
+         (should (string-search "Check line2b edge case" add-str))))
+
+     ;; General MR Discussion and Outdated sections exist in buffer
+     (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+       (should (string-search "MR Discussion (1)" text))
+       (should (string-search "General MR note" text))
+       (should (string-search "Outdated / Other Diff Comments (1)" text))
+       (should (string-search "missing.txt:99" text)))
+
+     ;; Cycle resolved mode: collapsed -> expanded -> hidden -> collapsed
+     (code-review-toggle-resolved-comments)
+     (should (eq code-review--show-resolved-comments 'expanded))
+     (let ((res-str (substring-no-properties
+                     (overlay-get (car (code-review-test--comment-overlays)) 'after-string))))
+       (should (string-search "┌─" res-str)))
+
+     (code-review-toggle-resolved-comments)
+     (should (eq code-review--show-resolved-comments 'hidden))
+     ;; Resolved overlay removed -> only 2 inline overlays left
+     (should (= (length (code-review-test--comment-overlays)) 2))
+
+     ;; Toggle all inline comments off & back on
+     (code-review-toggle-comments)
+     (should (null (code-review-test--comment-overlays)))
+     (code-review-toggle-comments)
+     (should (= (length (code-review-test--comment-overlays)) 2))
+
+     ;; Reordering files preserves comment overlays cleanly without duplicates
+     (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
+     (code-review-move-file-down)
+     (should (= (length (code-review-test--comment-overlays)) 2)))))
+
+(ert-deftest code-review-test-comment-navigation ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (setq code-review--threads (code-review-test--sample-threads))
+     (code-review--rerender-from-cache)
+     (goto-char (point-min))
+     (let (visited)
+       (dotimes (_ 6)
+         (let ((before (point)))
+           (code-review-next-comment)
+           (when (> (point) before)
+             (push (buffer-substring-no-properties (pos-bol) (pos-eol)) visited))))
+       (setq visited (nreverse visited))
+       ;; Should visit general thread, then inline -line2, +line2b, and context foo
+       (should (member "-line2" visited))
+       (should (member "+line2b" visited))
+       (should (member " foo" visited))
+       ;; Navigating backward moves to earlier comment line
+       (let ((last-pos (point)))
+         (code-review-previous-comment)
+         (should (< (point) last-pos)))))))
+
+(ert-deftest code-review-test-open-mr-flow ()
+  (let ((dir (make-temp-file "code-review-mr-" t))
+        (code-review-state-file nil))
+    (unwind-protect
+        (let ((default-directory (file-name-as-directory dir))
+              (magit-display-buffer-function
+               #'magit-display-buffer-same-window-except-diff-v1))
+          (call-process "git" nil nil nil "init" "-b" "feat")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (with-temp-file (expand-file-name "alpha.txt" dir) (insert "line1\nline2\nline3\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Base")
+          (let ((base-sha (magit-rev-parse "HEAD")))
+            (with-temp-file (expand-file-name "alpha.txt" dir)
+              (insert "line1\nline2-mod\nline2b\nline3\n"))
+            (call-process "git" nil nil nil "add" ".")
+            (call-process "git" nil nil nil "commit" "-m" "Head")
+            (let* ((head-sha (magit-rev-parse "HEAD"))
+                   (fake-mr (code-review-mr--create
+                             :id 99 :title "My MR" :author "alice"
+                             :state "opened" :source-branch "feat" :target-branch "main"
+                             :base-sha base-sha :start-sha base-sha :head-sha head-sha
+                             :provider 'gitlab))
+                   (fake-threads
+                    (list (code-review-thread--create
+                           :id "mr-t1" :kind 'inline
+                           :old-path "alpha.txt" :new-path "alpha.txt"
+                           :old-line nil :new-line 3
+                           :notes (list (code-review-note--create
+                                         :id 10 :author "bob" :body "Nice MR change"
+                                         :created-at "2026-12-07T12:00:00Z"))))))
+              (cl-letf (((symbol-function 'code-review-forge-get-mr-sync)
+                         (lambda (&rest _) fake-mr))
+                        ((symbol-function 'code-review-forge-fetch-discussions)
+                         (lambda (_prov _iid cb &optional _dir)
+                           (funcall cb fake-threads nil))))
+                (let ((buf (code-review-open-mr 99)))
+                  (unwind-protect
+                      (with-current-buffer buf
+                        (should (eq major-mode 'code-review-mode))
+                        (should (= (code-review-mr-id code-review--mr) 99))
+                        (should (= (length (code-review-test--comment-overlays)) 1))
+                        (should (string-search "Nice MR change"
+                                               (substring-no-properties
+                                                (overlay-get
+                                                 (car (code-review-test--comment-overlays))
+                                                 'after-string)))))
+                    (when (buffer-live-p buf) (kill-buffer buf))))))))
+      (delete-directory dir t))))
 
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here

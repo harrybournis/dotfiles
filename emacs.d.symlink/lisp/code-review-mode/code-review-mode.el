@@ -27,6 +27,9 @@
 (require 'magit-section)
 (require 'code-review-diff)
 (require 'code-review-state)
+(require 'code-review-forge)
+(require 'code-review-forge-gitlab)
+(require 'code-review-comments)
 
 ;;; Customization & Faces
 
@@ -122,6 +125,21 @@ Set to nil or an empty string to omit the badge text."
 
 (defvar-local code-review--pinned-buffer nil
   "Companion pinned-only buffer associated with this review buffer.")
+
+(defvar-local code-review--mr nil
+  "Normalized `code-review-mr' associated with this buffer, if any.")
+
+(defvar-local code-review--threads nil
+  "Cached list of normalized `code-review-thread' structs for this buffer.")
+
+(defvar-local code-review--matched-comments nil
+  "Alist of (EOL . THREADS) matched against hunks on the last refresh.")
+
+(defvar-local code-review--show-comments nil
+  "Buffer-local toggle for displaying inline review comment overlays.")
+
+(defvar-local code-review--show-resolved-comments nil
+  "Buffer-local display mode for resolved inline threads.")
 
 (defvar code-review--reuse-cache nil
   "Dynamically bound to t during cached re-renders to avoid re-running git.")
@@ -304,11 +322,11 @@ Returns nil if TEXT is nil or empty."
   (code-review--clear-pin-filter-overlays)
   (when (and code-review--pinned-only magit-root-section code-review--state)
     (add-to-invisibility-spec 'code-review-pin-filter)
-    ;; Hide diffstat when focused on pinned items.
+    ;; Hide diffstat and comment sections when focused on pinned items.
     (code-review--walk-sections
      magit-root-section
      (lambda (sec)
-       (when (eq (oref sec type) 'diffstat)
+       (when (memq (oref sec type) '(diffstat mr-comments outdated-comments))
          (code-review--make-pin-filter-overlay (oref sec start) (oref sec end)))))
     (dolist (file-sec (code-review--diff-file-sections))
       (cond
@@ -331,11 +349,17 @@ Returns nil if TEXT is nil or empty."
 
 (defun code-review--update-header-line ()
   "Update buffer header line reflecting target and active view filters."
-  (let* ((base (pcase code-review--kind
-                 ('commit (format "Code Review: commit %s"
-                                  (or magit-buffer-revision code-review--target)))
-                 (_ (format "Code Review: %s"
-                            (or magit-buffer-diff-range code-review--target)))))
+  (let* ((base (cond
+                (code-review--mr
+                 (format "Code Review: MR !%s — %s"
+                         (code-review-mr-id code-review--mr)
+                         (or (code-review-mr-title code-review--mr) "")))
+                ((eq code-review--kind 'commit)
+                 (format "Code Review: commit %s"
+                         (or magit-buffer-revision code-review--target)))
+                (t
+                 (format "Code Review: %s"
+                         (or magit-buffer-diff-range code-review--target)))))
          (suffix (cond
                   (code-review--pinned-buffer-p " [Pinned Buffer]")
                   (code-review--pinned-only " [Pinned Only]")
@@ -458,6 +482,100 @@ from expanding it until explicitly opened or unmarked."
       (code-review-diff-apply-line-numbers)
     (code-review-diff-clear-line-numbers)))
 
+(defun code-review-toggle-comments ()
+  "Toggle display of inline review comment overlays in the current buffer."
+  (interactive)
+  (setq code-review--show-comments (not code-review--show-comments))
+  (code-review-comments-apply-overlays
+   code-review--matched-comments
+   code-review--show-comments
+   code-review--show-resolved-comments)
+  (message "Inline review comments %s"
+           (if code-review--show-comments "shown" "hidden")))
+
+(defun code-review-toggle-resolved-comments ()
+  "Cycle display of resolved threads: collapsed -> expanded -> hidden."
+  (interactive)
+  (setq code-review--show-resolved-comments
+        (pcase code-review--show-resolved-comments
+          ('collapsed 'expanded)
+          ('expanded  'hidden)
+          (_          'collapsed)))
+  (code-review-comments-apply-overlays
+   code-review--matched-comments
+   code-review--show-comments
+   code-review--show-resolved-comments)
+  (message "Resolved review comments: %s" code-review--show-resolved-comments))
+
+(defun code-review--apply-fetched-discussions (buf mr threads err)
+  "Apply fetched THREADS for MR into BUF, or report ERR."
+  (cond
+   (err (message "Code review comments error: %s" err))
+   ((not (buffer-live-p buf)) nil)
+   (t
+    (with-current-buffer buf
+      (when mr (setq code-review--mr mr))
+      (setq code-review--threads threads)
+      (code-review--rerender-from-cache)
+      (message "Loaded %d review thread%s for MR !%s"
+               (length threads)
+               (if (= (length threads) 1) "" "s")
+               (code-review-mr-id (or mr code-review--mr)))))))
+
+(defun code-review--range-head-sha ()
+  "Return the head commit SHA for the current review buffer, or nil."
+  (cond
+   ((eq code-review--kind 'commit)
+    (or magit-buffer-revision-oid
+        (and code-review--target (magit-rev-parse code-review--target))))
+   ((and (stringp code-review--target)
+         (string-match "\\(\\.\\.\\.\\|\\.\\.\\)\\(.*\\)\\'" code-review--target))
+    (let ((right (match-string 2 code-review--target)))
+      (magit-rev-parse (if (string-empty-p right) "HEAD" right))))
+   (t (magit-rev-parse "HEAD"))))
+
+(defun code-review-fetch-comments ()
+  "Asynchronously fetch MR review comments for the current buffer."
+  (interactive)
+  (unless (derived-mode-p 'code-review-mode)
+    (user-error "Not in a `code-review-mode' buffer"))
+  (let* ((buf (current-buffer))
+         (dir default-directory)
+         (provider (if code-review--mr
+                       (code-review-mr-provider code-review--mr)
+                     (code-review-forge-detect-provider dir))))
+    (message "Fetching review comments...")
+    (if code-review--mr
+        (code-review-forge-fetch-discussions
+         provider (code-review-mr-id code-review--mr)
+         (lambda (threads err)
+           (code-review--apply-fetched-discussions buf code-review--mr threads err))
+         dir)
+      (let ((sha (code-review--range-head-sha))
+            (branch (magit-get-current-branch)))
+        (cl-labels
+            ((on-mr (mr err)
+               (cond
+                (err (message "Code review comments error: %s" err))
+                (mr
+                 (code-review-forge-fetch-discussions
+                  provider (code-review-mr-id mr)
+                  (lambda (threads derr)
+                    (code-review--apply-fetched-discussions buf mr threads derr))
+                  dir))
+                (t (message "No matching MR found for this review")))))
+          (if sha
+              (code-review-forge-find-mr-for-commit
+               provider sha
+               (lambda (mr err)
+                 (if (or mr err (not branch))
+                     (on-mr mr err)
+                   (code-review-forge-find-mr-for-branch provider branch #'on-mr dir)))
+               dir)
+            (if branch
+                (code-review-forge-find-mr-for-branch provider branch #'on-mr dir)
+              (message "No commit or branch to match against an MR"))))))))
+
 (defun code-review--swap-adjacent (list index dir)
   "Return copy of LIST with element at INDEX swapped by DIR (-1 or 1).
 Returns nil if swap would go out of bounds."
@@ -564,7 +682,11 @@ Pinned items move to the first place in the list."
          (range magit-buffer-diff-range)
          (diff-args magit-buffer-diff-args)
          (diff-files magit-buffer-diff-files)
-         (show-ln code-review--show-line-numbers))
+         (show-ln code-review--show-line-numbers)
+         (mr code-review--mr)
+         (threads code-review--threads)
+         (show-comments code-review--show-comments)
+         (show-resolved code-review--show-resolved-comments))
     (setq code-review--pinned-buffer pinned-buf)
     (with-current-buffer pinned-buf
       (setq default-directory dir)
@@ -574,9 +696,13 @@ Pinned items move to the first place in the list."
             code-review--target target
             code-review--state state
             code-review--raw-diff-cache cache
+            code-review--mr mr
+            code-review--threads threads
             code-review--pinned-buffer-p t
             code-review--source-buffer source-buf
             code-review--show-line-numbers show-ln
+            code-review--show-comments show-comments
+            code-review--show-resolved-comments show-resolved
             magit-buffer-revision rev
             magit-buffer-diff-range range
             magit-buffer-diff-type 'committed
@@ -774,6 +900,11 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
   "K" #'code-review-move-file-up
   "J" #'code-review-move-file-down
   "R" #'code-review-reset-state
+  "] c" #'code-review-next-comment
+  "[ c" #'code-review-previous-comment
+  "c t" #'code-review-toggle-comments
+  "c R" #'code-review-toggle-resolved-comments
+  "c f" #'code-review-fetch-comments
   "<remap> <magit-section-cycle>"            #'code-review-section-cycle
   "<remap> <magit-section-cycle-global>"     #'code-review-section-cycle-global
   "<remap> <magit-section-show-children>"    #'code-review-section-show-children
@@ -795,7 +926,9 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
   :group 'code-review
   (unless code-review--state
     (setq code-review--state (code-review-state--create)))
-  (setq code-review--show-line-numbers code-review-show-line-numbers)
+  (setq code-review--show-line-numbers code-review-show-line-numbers
+        code-review--show-comments code-review-show-comments
+        code-review--show-resolved-comments code-review-show-resolved-comments)
   (add-hook 'kill-buffer-hook #'code-review--persist-state nil t))
 
 (put 'code-review-mode 'magit-diff-default-arguments
@@ -841,30 +974,54 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
   "Refresh the current `code-review-mode' buffer."
   (code-review--ensure-state)
   (code-review--update-header-line)
-  (pcase code-review--kind
-    ('commit
-     (setq magit-buffer-revision-oid (magit-commit-oid magit-buffer-revision))
-     (magit-insert-section (commitbuf)
-       (unless code-review--pinned-buffer-p
-         (magit-insert-revision-headers)
-         (magit-insert-revision-message))
-       (code-review--insert-ordered-diff)))
-    (_
-     (setq magit-buffer-diff-range-oids
-           (and magit-buffer-diff-range
-                (magit-hash-range magit-buffer-diff-range)))
-     (magit-insert-section (diffbuf)
-       (code-review--insert-ordered-diff))))
-  (code-review--apply-seen-state)
-  (code-review--apply-pin-overlays)
-  (if code-review--show-line-numbers
-      (code-review-diff-apply-line-numbers)
-    (code-review-diff-clear-line-numbers))
-  (if code-review--pinned-only
-      (code-review--apply-pin-filter-overlays)
-    (code-review--clear-pin-filter-overlays)))
+  (let ((matched nil))
+    (pcase code-review--kind
+      ('commit
+       (setq magit-buffer-revision-oid (magit-commit-oid magit-buffer-revision))
+       (magit-insert-section (commitbuf)
+         (unless code-review--pinned-buffer-p
+           (magit-insert-revision-headers)
+           (magit-insert-revision-message)
+           (when code-review--threads
+             (code-review-comments-insert-general-section code-review--threads)))
+         (code-review--insert-ordered-diff)
+         (when code-review--threads
+           (let ((res (code-review-comments-match-inline
+                       magit-root-section code-review--threads)))
+             (setq matched (plist-get res :matched))
+             (unless code-review--pinned-buffer-p
+               (code-review-comments-insert-outdated-section
+                (plist-get res :unmatched)))))))
+      (_
+       (setq magit-buffer-diff-range-oids
+             (and magit-buffer-diff-range
+                  (magit-hash-range magit-buffer-diff-range)))
+       (magit-insert-section (diffbuf)
+         (when (and code-review--threads (not code-review--pinned-buffer-p))
+           (code-review-comments-insert-general-section code-review--threads))
+         (code-review--insert-ordered-diff)
+         (when code-review--threads
+           (let ((res (code-review-comments-match-inline
+                       magit-root-section code-review--threads)))
+             (setq matched (plist-get res :matched))
+             (unless code-review--pinned-buffer-p
+               (code-review-comments-insert-outdated-section
+                (plist-get res :unmatched))))))))
+    (setq code-review--matched-comments matched)
+    (code-review--apply-seen-state)
+    (code-review--apply-pin-overlays)
+    (if code-review--show-line-numbers
+        (code-review-diff-apply-line-numbers)
+      (code-review-diff-clear-line-numbers))
+    (code-review-comments-apply-overlays
+     code-review--matched-comments
+     code-review--show-comments
+     code-review--show-resolved-comments)
+    (if code-review--pinned-only
+        (code-review--apply-pin-filter-overlays)
+      (code-review--clear-pin-filter-overlays))))
 
-(defun code-review--setup-buffer (kind target args files &optional locked)
+(defun code-review--setup-buffer (kind target args files &optional locked mr)
   "Create or refresh a `code-review-mode' buffer for KIND and TARGET."
   (require 'magit)
   (let ((range (if (eq kind 'commit)
@@ -874,6 +1031,9 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
     (magit-setup-buffer #'code-review-mode locked
       (code-review--kind kind)
       (code-review--target target)
+      (code-review--mr mr)
+      (code-review--threads nil)
+      (code-review--matched-comments nil)
       (code-review--pinned-only nil)
       (magit-buffer-revision rev)
       (magit-buffer-diff-range range)
@@ -983,6 +1143,57 @@ unstaged, staged, unmerged, or stash contexts."
         (code-review-show-commit rev args files module)))))
 
 ;;;###autoload
+(defun code-review-open-mr (&optional iid)
+  "Open a GitLab/forge Merge Request in `code-review-mode' with review comments.
+When IID is nil, prompts with open MRs (prioritizing the current branch)."
+  (interactive)
+  (magit-with-toplevel
+    (let* ((dir default-directory)
+           (provider (code-review-forge-detect-provider dir))
+           (chosen-iid
+            (or iid
+                (let* ((mrs (code-review-forge-list-mrs-sync provider dir))
+                       (branch (magit-get-current-branch)))
+                  (unless mrs
+                    (user-error "No open merge requests found"))
+                  (let* ((sorted
+                          (sort (copy-sequence mrs)
+                                (lambda (a b)
+                                  (and branch
+                                       (equal (code-review-mr-source-branch a) branch)
+                                       (not (equal (code-review-mr-source-branch b) branch))))))
+                         (candidates
+                          (mapcar (lambda (mr)
+                                    (cons (format "!%s  %s  (%s -> %s)  @%s"
+                                                  (code-review-mr-id mr)
+                                                  (or (code-review-mr-title mr) "")
+                                                  (or (code-review-mr-source-branch mr) "")
+                                                  (or (code-review-mr-target-branch mr) "")
+                                                  (or (code-review-mr-author mr) ""))
+                                          (code-review-mr-id mr)))
+                                  sorted))
+                         (choice (completing-read "Review MR: " candidates nil t)))
+                    (cdr (assoc choice candidates))))))
+           (mr (code-review-forge-get-mr-sync provider chosen-iid dir))
+           (base (code-review-mr-base-sha mr))
+           (head (code-review-mr-head-sha mr))
+           (range (if (and base head)
+                      (format "%s..%s" base head)
+                    (format "%s...%s"
+                            (code-review-mr-target-branch mr)
+                            (code-review-mr-source-branch mr)))))
+      (when (and base head
+                 (or (not (magit-rev-verify base))
+                     (not (magit-rev-verify head))))
+        (if (yes-or-no-p "MR commits are not present locally. Run `git fetch'? ")
+            (magit-call-git "fetch")
+          (user-error "Cannot diff MR !%s without fetching its commits" chosen-iid)))
+      (let ((buf (code-review--setup-buffer 'range range nil nil nil mr)))
+        (with-current-buffer buf
+          (code-review-fetch-comments))
+        buf))))
+
+;;;###autoload
 (defun code-review-setup-magit-integration ()
   "Register `code-review-mode' commands in Magit.
 - When `code-review-replace-magit-diff-dwim' is non-nil, replaces `d d'
@@ -1006,7 +1217,10 @@ unstaged, staged, unmerged, or stash contexts."
         '("R" "Review range" code-review-diff-range)))
     (unless (ignore-errors (transient-get-suffix 'magit-diff "C"))
       (transient-append-suffix 'magit-diff "c"
-        '("C" "Review commit" code-review-show-commit)))))
+        '("C" "Review commit" code-review-show-commit)))
+    (unless (ignore-errors (transient-get-suffix 'magit-diff "M"))
+      (transient-append-suffix 'magit-diff "C"
+        '("M" "Review MR" code-review-open-mr)))))
 
 ;;;###autoload
 (defun code-review-teardown-magit-integration ()
@@ -1032,6 +1246,12 @@ unstaged, staged, unmerged, or stash contexts."
       "K"  #'code-review-move-file-up
       "J"  #'code-review-move-file-down
       "R"  #'code-review-reset-state
+      "c"  nil
+      "ct" #'code-review-toggle-comments
+      "cR" #'code-review-toggle-resolved-comments
+      "cf" #'code-review-fetch-comments
+      "]c" #'code-review-next-comment
+      "[c" #'code-review-previous-comment
       "z"  nil
       "za" #'magit-section-toggle
       "zo" #'magit-section-show
