@@ -806,8 +806,13 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
                             'face 'shadow))
       (let ((beg (point)))
         (insert ordered)
-        (goto-char beg)
-        (magit-diff-wash-diffs magit-buffer-diff-args)))))
+        (unless (bolp)
+          (insert "\n"))
+        (save-restriction
+          (narrow-to-region beg (point))
+          (goto-char beg)
+          (magit-diff-wash-diffs magit-buffer-diff-args))
+        (goto-char (point-max))))))
 
 (defun code-review-refresh-buffer ()
   "Refresh the current `code-review-mode' buffer."

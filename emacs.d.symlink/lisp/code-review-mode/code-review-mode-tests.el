@@ -698,5 +698,45 @@ Binary files pic.png and pic.png differ
             (code-review-teardown-magit-integration)))
       (delete-directory dir t))))
 
+(ert-deftest code-review-test-wash-hook-narrowed-to-diff-in-commit-view ()
+  (let* ((dir (make-temp-file "code-review-narrow-" t))
+         (code-review-state-file nil)
+         (hook-saw-commit-msg nil)
+         (hook-saw-diff nil)
+         (hook-fn
+          (lambda ()
+            (let ((txt (buffer-substring-no-properties
+                        (point-min) (point-max))))
+              (when (string-search "UNIQUE_COMMIT_SUBJECT_TOKEN" txt)
+                (setq hook-saw-commit-msg t))
+              (when (string-search "diff --git " txt)
+                (setq hook-saw-diff t))))))
+    (add-hook 'magit-diff-wash-diffs-hook hook-fn)
+    (unwind-protect
+        (let ((default-directory (file-name-as-directory dir))
+              (magit-display-buffer-function
+               #'magit-display-buffer-same-window-except-diff-v1))
+          (call-process "git" nil nil nil "init" "-b" "main")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a1\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Init")
+          (with-temp-file (expand-file-name "a.txt" dir) (insert "a2\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "UNIQUE_COMMIT_SUBJECT_TOKEN")
+          (let ((buf (code-review-show-commit "HEAD")))
+            (unwind-protect
+                (with-current-buffer buf
+                  (should hook-saw-diff)
+                  (should-not hook-saw-commit-msg)
+                  ;; Commit message is still present in the final buffer
+                  (should (string-search "UNIQUE_COMMIT_SUBJECT_TOKEN"
+                                         (buffer-substring-no-properties
+                                          (point-min) (point-max)))))
+              (when (buffer-live-p buf) (kill-buffer buf)))))
+      (remove-hook 'magit-diff-wash-diffs-hook hook-fn)
+      (delete-directory dir t))))
+
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here
