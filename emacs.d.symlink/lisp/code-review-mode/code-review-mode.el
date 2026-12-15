@@ -379,13 +379,13 @@ Returns nil if TEXT is nil or empty."
     (magit-set-header-line-format (concat base suffix))))
 
 (defun code-review--rerender-from-cache (&optional focus-key)
-  "Re-render current buffer from cached raw diff and move to FOCUS-KEY."
-  (let ((target-key (or focus-key
-                        (when-let* ((sec (code-review--target-section)))
-                          (code-review-section-key sec))))
-        (code-review--reuse-cache t))
+  "Re-render current buffer from cached raw diff.
+Magit puts point back on the same line.  FOCUS-KEY overrides that and
+moves to the start of that file or hunk section."
+  (let ((code-review--reuse-cache t))
     (magit-refresh-buffer)
-    (when-let* ((sec (and target-key (code-review--find-section-by-key target-key))))
+    (when-let* ((sec (and focus-key
+                          (code-review--find-section-by-key focus-key))))
       (goto-char (oref sec start)))))
 
 (defun code-review--sync-companion-buffer ()

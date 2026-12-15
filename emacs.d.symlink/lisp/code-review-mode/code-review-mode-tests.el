@@ -983,6 +983,16 @@ Binary files pic.png and pic.png differ
 
 ;;; Forge Iteration 2 Tests: Inline Overlays, Sections, Navigation & MR Launcher
 
+(defun code-review-test--resolved-mark (line)
+  "Return the resolved-comment mark on the diff line starting with LINE."
+  (goto-char (point-min))
+  (re-search-forward (concat "^" (regexp-quote line)))
+  (let ((mark nil))
+    (dolist (ov (overlays-in (line-end-position) (line-end-position)))
+      (when (overlay-get ov 'code-review-resolved-mark)
+        (setq mark (overlay-get ov 'after-string))))
+    mark))
+
 (defun code-review-test--inline-comments ()
   "Return inline comment blocks as (ANCHOR-LINE . TEXT), buffer order."
   (let ((blocks nil)
@@ -1076,6 +1086,8 @@ Binary files pic.png and pic.png differ
        (let ((res-str (substring-no-properties (cdr (nth 0 comments)))))
          (should (string-search "[resolved]" res-str))
          (should-not (string-search "┌─" res-str)))
+       (should (string-search "✓" (code-review-test--resolved-mark "-line2")))
+       (should-not (code-review-test--resolved-mark "+line2b"))
        ;; Unresolved thread with reply shows full box and reply
        (let ((add-str (substring-no-properties (cdr (nth 1 comments)))))
          (should (string-search "@bob" add-str))
@@ -1115,19 +1127,40 @@ Binary files pic.png and pic.png differ
 
      (code-review-toggle-resolved-comments)
      (should (eq code-review--show-resolved-comments 'hidden))
-     ;; Resolved comment removed -> only 2 inline comments left
+     ;; Resolved body is hidden; the code line keeps its mark.
      (should (= (length (code-review-test--inline-comments)) 2))
+     (should (string-search "✓" (code-review-test--resolved-mark "-line2")))
 
      ;; Toggle all inline comments off & back on
      (code-review-toggle-comments)
      (should (null (code-review-test--inline-comments)))
+     (should-not (code-review-test--resolved-mark "-line2"))
      (code-review-toggle-comments)
      (should (= (length (code-review-test--inline-comments)) 2))
+     (should (string-search "✓" (code-review-test--resolved-mark "-line2")))
 
      ;; Reordering files preserves comment lines cleanly without duplicates
      (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
      (code-review-move-file-down)
      (should (= (length (code-review-test--inline-comments)) 2)))))
+
+(ert-deftest code-review-test-rerender-keeps-comment-line ()
+  "Refreshing after a comment returns to the diff line, not the hunk heading."
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (setq code-review--threads (code-review-test--sample-threads))
+     (code-review--rerender-from-cache)
+     (goto-char (point-min))
+     (re-search-forward "^\\+line2b")
+     (let ((line (buffer-substring-no-properties (pos-bol) (pos-eol))))
+       (code-review--rerender-from-cache)
+       (should (equal (buffer-substring-no-properties (pos-bol) (pos-eol))
+                      line))
+       (let ((hunk (magit-diff--hunk-section)))
+         (code-review--rerender-from-cache
+          (code-review-section-key hunk))
+         (should (= (point) (oref (magit-diff--hunk-section) start))))))))
 
 (ert-deftest code-review-test-comment-point-stays-in-hunk ()
   "Point on an inline comment keeps the hunk focused and comment faces."

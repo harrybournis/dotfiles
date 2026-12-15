@@ -41,7 +41,8 @@
   "How resolved inline review threads are displayed.
 - `collapsed': show a compact one-line summary.
 - `expanded': show the full thread with a [resolved] badge.
-- `hidden': hide resolved inline threads completely."
+- `hidden': hide the thread body.
+In every mode, a code line with a resolved thread keeps an end-of-line mark."
   :type '(choice (const :tag "Collapsed 1-line summary" collapsed)
                  (const :tag "Expanded full thread" expanded)
                  (const :tag "Hidden" hidden))
@@ -283,9 +284,45 @@ Lines are wrapped so the comment fits in the window."
       (delete-region (car region) (cdr region))))
   (remove-overlays nil nil 'code-review-comment t))
 
+(defun code-review-comments--clear-resolved-marks ()
+  "Remove end-of-line marks for resolved review threads."
+  (remove-overlays nil nil 'code-review-resolved-mark t))
+
+(defun code-review-comments--resolved-mark (threads)
+  "Return an end-of-line mark when THREADS include a resolved thread.
+The mark is an overlay after-string, so it does not change hunk lines."
+  (let ((resolved (seq-filter #'code-review-thread-resolved-p threads)))
+    (when resolved
+      (propertize
+       (if (= (length resolved) 1)
+           " ✓"
+         (format " ✓%d" (length resolved)))
+       'face 'code-review-comment-resolved
+       'help-echo
+       (mapconcat
+        (lambda (thread)
+          (let ((note (car (code-review-thread-notes thread))))
+            (format "@%s: %s"
+                    (if note (code-review-note-author note) "?")
+                    (code-review-comments--first-line
+                     (if note (code-review-note-body note) "")
+                     80))))
+        resolved
+        "\n")))))
+
+(defun code-review-comments--apply-resolved-mark (eol threads)
+  "Mark the diff line ending at EOL when THREADS include a resolved thread."
+  (when-let* ((label (and (integerp eol)
+                          (<= eol (point-max))
+                          (code-review-comments--resolved-mark threads))))
+    (let ((ov (make-overlay eol eol)))
+      (overlay-put ov 'code-review-resolved-mark t)
+      (overlay-put ov 'after-string label))))
+
 (defun code-review-comments-clear-overlays ()
   "Remove inline review comments from the current buffer."
-  (code-review-comments--delete-lines))
+  (code-review-comments--delete-lines)
+  (code-review-comments--clear-resolved-marks))
 
 (defun code-review-comments-apply-overlays (matched-alist show-p resolved-mode)
   "Insert inline comment lines for MATCHED-ALIST when SHOW-P is non-nil.
@@ -293,9 +330,12 @@ Comments are buffer text, not overlay after-strings, so line motion can
 enter and leave them.  MATCHED-ALIST positions must refer to the buffer
 with no comment lines inserted; existing comment lines are removed first.
 Inserted text keeps the anchored hunk's `magit-section' property, so
-point on a comment is still inside that hunk."
+point on a comment is still inside that hunk.  A line with a resolved
+thread also gets an end-of-line mark, including when that thread's body
+is hidden."
   (save-excursion
     (code-review-comments--delete-lines)
+    (code-review-comments--clear-resolved-marks)
     (when show-p
       (dolist (entry (sort (copy-sequence matched-alist)
                            (lambda (a b) (> (car a) (car b)))))
@@ -323,7 +363,8 @@ point on a comment is still inside that hunk."
                        'keymap (get-text-property src 'keymap)
                        'rear-nonsticky '(code-review-comment-line
                                          code-review-threads
-                                         keymap))))))))))
+                                         keymap)))))
+          (code-review-comments--apply-resolved-mark eol threads))))))
 
 (defun code-review--comment-lines-between (start end)
   "Count inserted review-comment lines in START..END."
