@@ -12,6 +12,7 @@
 (require 'code-review-mode)
 (require 'code-review-forge)
 (require 'code-review-forge-gitlab)
+(require 'code-review-forge-github)
 
 (defconst code-review-test--sample-diff
   "diff --git alpha.txt alpha.txt
@@ -1373,7 +1374,7 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                      "projects/:fullpath/merge_requests/7/discussions/disc%2F1/notes/9")))
     (should-not (nth 3 delete))
     (should-error
-     (code-review-forge-post-reply 'github 1 "d" "x" #'ignore)
+     (code-review-forge-post-reply 'unknown 1 "d" "x" #'ignore)
      :type 'user-error)))
 
 (ert-deftest code-review-test-comment-composer-submit-cancel ()
@@ -1532,6 +1533,324 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                                            (nth 3 (car calls))))
                                t)))))))))
     (code-review-test--kill-comment-buffers)))
+
+;;; Forge Iteration 4 Tests: GitHub Provider, Normalization, Placement
+
+(defconst code-review-test--github-pull-json
+  "{\"number\": 17, \"title\": \"Add feature\", \"state\": \"open\", \"merged\": false,
+    \"html_url\": \"https://github.com/acme/widgets/pull/17\",
+    \"user\": {\"login\": \"alice\"},
+    \"head\": {\"ref\": \"feat/x\", \"sha\": \"ccc\"},
+    \"base\": {\"ref\": \"main\", \"sha\": \"bbb\"}}"
+  "REST fixture for one GitHub pull request.")
+
+(defconst code-review-test--github-compare-json
+  "{\"merge_base_commit\": {\"sha\": \"aaa\"}}"
+  "REST fixture for the merge base of a pull request.")
+
+(defconst code-review-test--github-graphql-json
+  "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[
+      {\"id\":\"PRRT_del\",\"isResolved\":true,\"isOutdated\":false,\"path\":\"alpha.txt\",\"line\":2,\"originalLine\":2,\"diffSide\":\"LEFT\",
+       \"comments\":{\"nodes\":[{\"databaseId\":2,\"author\":{\"login\":\"carol\"},\"body\":\"Why delete line2?\",\"createdAt\":\"2026-12-01T10:01:00Z\",\"updatedAt\":\"2026-12-01T10:01:00Z\"}]}},
+      {\"id\":\"PRRT_add\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"alpha.txt\",\"line\":3,\"originalLine\":3,\"diffSide\":\"RIGHT\",
+       \"comments\":{\"nodes\":[
+         {\"databaseId\":3,\"author\":{\"login\":\"bob\"},\"body\":\"Check line2b edge case\",\"createdAt\":\"2026-12-01T10:02:00Z\",\"updatedAt\":\"2026-12-01T10:02:00Z\"},
+         {\"databaseId\":4,\"author\":null,\"body\":\"Good catch, fixed!\",\"createdAt\":\"2026-12-01T10:03:00Z\",\"updatedAt\":\"2026-12-01T10:03:00Z\"}]}},
+      {\"id\":\"PRRT_ctx\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"beta.txt\",\"line\":1,\"originalLine\":1,\"diffSide\":\"RIGHT\",
+       \"comments\":{\"nodes\":[{\"databaseId\":5,\"author\":{\"login\":\"eve\"},\"body\":\"Context comment on foo\",\"createdAt\":\"2026-12-01T10:04:00Z\",\"updatedAt\":\"2026-12-01T10:04:00Z\"}]}},
+      {\"id\":\"PRRT_old\",\"isResolved\":false,\"isOutdated\":true,\"path\":\"missing.txt\",\"line\":null,\"originalLine\":99,\"diffSide\":\"RIGHT\",
+       \"comments\":{\"nodes\":[{\"databaseId\":6,\"author\":{\"login\":\"frank\"},\"body\":\"Stale thread body\",\"createdAt\":\"2026-12-01T10:05:00Z\",\"updatedAt\":\"2026-12-01T10:05:00Z\"}]}}
+    ]}}}}}"
+  "GraphQL fixture with added, deleted, context, and outdated review threads.")
+
+(defconst code-review-test--github-issue-comments-json
+  "[{\"id\":1,\"user\":{\"login\":\"dave\"},\"body\":\"General MR note\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:00:00Z\"}]"
+  "REST fixture for one general pull request comment.")
+
+(defun code-review-test--github-threads ()
+  "Return normalized threads from the GitHub fixtures."
+  (append (code-review-forge-github-parse-review-threads
+           (alist-get 'data (code-review-forge-parse-json-pages
+                             code-review-test--github-graphql-json)))
+          (code-review-forge-github-parse-issue-comments
+           (code-review-forge-parse-json-pages
+            code-review-test--github-issue-comments-json))))
+
+(defun code-review-test--github-repo (&optional _)
+  "Stub GitHub owner/repo for tests that do not touch a git remote."
+  '("acme" . "widgets"))
+
+(ert-deftest code-review-test-github-remote-and-provider ()
+  (should (equal (code-review-forge-github-parse-remote "git@github.com:acme/widgets.git")
+                 '("acme" . "widgets")))
+  (should (equal (code-review-forge-github-parse-remote "https://github.com/acme/widgets.git")
+                 '("acme" . "widgets")))
+  (should (equal (code-review-forge-github-parse-remote "https://github.com/acme/widgets")
+                 '("acme" . "widgets")))
+  (should (equal (code-review-forge-github-parse-remote "ssh://git@github.com/acme/widgets.git")
+                 '("acme" . "widgets")))
+  (should-not (code-review-forge-github-parse-remote "https://gitlab.com/acme/widgets.git"))
+  (should-not (code-review-forge-github-parse-remote nil))
+  (cl-letf (((symbol-function 'code-review-forge-remote-url)
+             (lambda (&optional _) "git@github.com:acme/widgets.git")))
+    (should (eq (code-review-forge-detect-provider "/tmp") 'github)))
+  (cl-letf (((symbol-function 'code-review-forge-remote-url)
+             (lambda (&optional _) "https://gitlab.example.com/acme/widgets.git")))
+    (should (eq (code-review-forge-detect-provider "/tmp") 'gitlab))
+    (should-error (code-review-forge-list-mrs-sync 'github "/tmp") :type 'user-error))
+  (should (equal (code-review-mr-label
+                  (code-review-mr--create :id 17 :provider 'github))
+                 "PR #17"))
+  (should (equal (code-review-mr-label
+                  (code-review-mr--create :id 17 :provider 'gitlab))
+                 "MR !17")))
+
+(ert-deftest code-review-test-github-parse-pr-and-threads ()
+  (let* ((pull (code-review-forge-parse-json-pages code-review-test--github-pull-json))
+         (mr (code-review-forge-github-parse-pr pull "aaa"))
+         (merged (code-review-forge-github-parse-pr
+                  (code-review-forge-parse-json-pages
+                   "{\"number\": 3, \"title\": \"Done\", \"state\": \"closed\", \"merged\": true,
+                     \"user\": {\"login\": \"bob\"},
+                     \"head\": {\"ref\": \"feat\", \"sha\": \"hhh\"},
+                     \"base\": {\"ref\": \"main\", \"sha\": \"bbb\"}}"))))
+    (should (= (code-review-mr-id mr) 17))
+    (should (equal (code-review-mr-title mr) "Add feature"))
+    (should (equal (code-review-mr-author mr) "alice"))
+    (should (equal (code-review-mr-state mr) "open"))
+    (should (equal (code-review-mr-source-branch mr) "feat/x"))
+    (should (equal (code-review-mr-target-branch mr) "main"))
+    (should (equal (code-review-mr-base-sha mr) "aaa"))
+    (should (equal (code-review-mr-start-sha mr) "bbb"))
+    (should (equal (code-review-mr-head-sha mr) "ccc"))
+    (should (eq (code-review-mr-provider mr) 'github))
+    (should (equal (code-review-mr-state merged) "merged")))
+  (let ((threads (code-review-test--github-threads))
+        (by-id (lambda (id)
+                 (seq-find (lambda (th) (equal (code-review-thread-id th) id))
+                           (code-review-test--github-threads)))))
+    (should (= (length threads) 5))
+    (let ((del (funcall by-id "PRRT_del"))
+          (add (funcall by-id "PRRT_add"))
+          (ctx (funcall by-id "PRRT_ctx"))
+          (old (funcall by-id "PRRT_old"))
+          (gen (car (seq-filter (lambda (th) (eq (code-review-thread-kind th) 'general))
+                                threads))))
+      (should (eq (code-review-thread-kind del) 'inline))
+      (should (= (code-review-thread-old-line del) 2))
+      (should (null (code-review-thread-new-line del)))
+      (should (code-review-thread-resolved-p del))
+      (should (code-review-thread-resolvable-p del))
+      (should (null (code-review-thread-old-line add)))
+      (should (= (code-review-thread-new-line add) 3))
+      (should-not (code-review-thread-resolved-p add))
+      (should (= (length (code-review-thread-notes add)) 2))
+      (should (equal (code-review-note-author (nth 1 (code-review-thread-notes add)))
+                     "unknown"))
+      (should (= (code-review-note-id (car (code-review-thread-notes add))) 3))
+      (should (null (code-review-thread-old-line ctx)))
+      (should (= (code-review-thread-new-line ctx) 1))
+      (should (equal (code-review-thread-new-path ctx) "beta.txt"))
+      (should (code-review-thread-outdated-p old))
+      (should (= (code-review-thread-new-line old) 99))
+      (should (equal (code-review-thread-new-path old) "missing.txt"))
+      (should (equal (code-review-thread-id gen) "issue-comment:1"))
+      (should-not (code-review-thread-resolvable-p gen))
+      (should (equal (code-review-note-body (car (code-review-thread-notes gen)))
+                     "General MR note"))))
+  (let* ((pages (code-review-forge-parse-json-pages
+                 "[{\"id\":1,\"user\":{\"login\":\"dave\"},\"body\":\"One\"}][{\"id\":2,\"user\":{\"login\":\"gina\"},\"body\":\"Two\"}]"))
+         (general (code-review-forge-github-parse-issue-comments pages)))
+    (should (= (length general) 2))
+    (should (equal (mapcar #'code-review-thread-id general)
+                   '("issue-comment:1" "issue-comment:2")))))
+
+(ert-deftest code-review-test-github-threads-match-diff-lines ()
+  "GitHub threads anchor to the same diff lines as GitLab threads."
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (setq code-review--mr (code-review-mr--create
+                            :id 17 :title "Add feature" :provider 'github
+                            :base-sha "aaa" :start-sha "bbb" :head-sha "ccc")
+           code-review--threads (code-review-test--github-threads))
+     (code-review--rerender-from-cache)
+     (code-review--update-header-line)
+     (should (string-search "PR #17" header-line-format))
+     (let ((comments (code-review-test--inline-comments)))
+       (should (= (length comments) 3))
+       (should (equal (mapcar #'car comments) '("-line2" "+line2b" " foo")))
+       (should (string-search "[resolved]"
+                              (substring-no-properties (cdr (nth 0 comments)))))
+       (let ((add-str (substring-no-properties (cdr (nth 1 comments)))))
+         (should (string-search "@bob" add-str))
+         (should (string-search "@unknown" add-str))
+         (should (string-search "Check line2b edge case" add-str))))
+     (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+       (should (string-search "MR Discussion (1)" text))
+       (should (string-search "General MR note" text))
+       (should (string-search "Outdated / Other Diff Comments (1)" text))
+       (should (string-search "missing.txt:99" text))))))
+
+(ert-deftest code-review-test-github-fetch-paginate-and-get ()
+  (let (calls)
+    (cl-letf (((symbol-function 'code-review-forge-github--require-repo)
+               #'code-review-test--github-repo)
+              ((symbol-function 'code-review-forge-run-sync)
+               (lambda (_program args &optional _directory)
+                 (let ((endpoint (car (last args))))
+                   (cond
+                    ((string-search "/compare/" endpoint)
+                     code-review-test--github-compare-json)
+                    ((string-search "/pulls/" endpoint)
+                     code-review-test--github-pull-json)
+                    ((string-search "/pulls?" endpoint)
+                     (concat "[" code-review-test--github-pull-json "]"))
+                    (t (user-error "unexpected sync %s" endpoint))))))
+              ((symbol-function 'code-review-forge-run-async)
+               (lambda (program args callback &optional directory input)
+                 (push (list program args directory input) calls)
+                 (let ((stdout
+                        (cond
+                         ((member "graphql" args)
+                          (if (= (cl-count-if
+                                  (lambda (call)
+                                    (member "graphql" (nth 1 call)))
+                                  calls)
+                                 1)
+                              "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"CUR1\"},\"nodes\":[{\"id\":\"T1\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"alpha.txt\",\"line\":3,\"diffSide\":\"RIGHT\",\"comments\":{\"nodes\":[{\"databaseId\":1,\"author\":{\"login\":\"a\"},\"body\":\"first\",\"createdAt\":\"2026-12-01T00:00:00Z\"}]}}]}}}}}"
+                            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"id\":\"T2\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"beta.txt\",\"line\":1,\"diffSide\":\"RIGHT\",\"comments\":{\"nodes\":[{\"databaseId\":2,\"author\":{\"login\":\"b\"},\"body\":\"second\",\"createdAt\":\"2026-12-01T00:00:00Z\"}]}}]}}}}}"))
+                         ((and (stringp (car (last args)))
+                               (string-search "/issues/" (car (last args))))
+                          "[]")
+                         ((and (stringp (car (last args)))
+                               (string-search "head=" (car (last args))))
+                          "[]"))))
+                   (if stdout
+                       (funcall callback stdout nil)
+                     (funcall callback nil (format "unexpected %s" args))))
+                 nil)))
+      (let ((mr (code-review-forge-get-mr-sync 'github 17 "/tmp")))
+        (should (equal (code-review-mr-base-sha mr) "aaa"))
+        (should (equal (code-review-mr-head-sha mr) "ccc"))
+        (should (eq (code-review-mr-provider mr) 'github)))
+      (let ((listed (code-review-forge-list-mrs-sync 'github "/tmp")))
+        (should (= (length listed) 1))
+        (should (equal (code-review-mr-base-sha (car listed)) "bbb")))
+      (let (found endpoint)
+        (code-review-forge-find-mr-for-branch
+         'github "feat/x"
+         (lambda (mr err) (setq found (list mr err)))
+         "/tmp")
+        (setq endpoint (car (last (nth 1 (car calls)))))
+        (should (string-search "head=acme:feat%2Fx" endpoint))
+        (should (null (car found))))
+      (setq calls nil)
+      (let (got err inputs)
+        (code-review-forge-fetch-discussions
+         'github 17
+         (lambda (threads e) (setq got threads err e))
+         "/tmp")
+        (setq inputs (nreverse (mapcar (lambda (call) (nth 3 call)) calls)))
+        (should (null err))
+        (should (equal (mapcar #'code-review-thread-id got) '("T1" "T2")))
+        (should (equal (car (car calls)) "gh"))
+        (let ((first (alist-get 'variables
+                                (code-review-forge-parse-json-pages (car inputs)))))
+          (should (assq 'cursor first))
+          (should-not (alist-get 'cursor first))
+          (should (= (alist-get 'number first) 17)))
+        (should (equal (alist-get 'cursor
+                                  (alist-get 'variables
+                                             (code-review-forge-parse-json-pages
+                                              (cadr inputs))))
+                       "CUR1"))))))
+
+(ert-deftest code-review-test-github-write-requests ()
+  (let* ((body "@alice `code` \"quoted\"\nsecond")
+         (base '(:base-sha "aaa" :start-sha "bbb" :head-sha "ccc"
+                 :old-path "alpha.txt" :new-path "alpha.txt"))
+         (added (code-review-forge-parse-json-pages
+                 (code-review-forge-github--inline-payload
+                  (append base '(:new-line 3)) body)))
+         (deleted (code-review-forge-parse-json-pages
+                   (code-review-forge-github--inline-payload
+                    (append base '(:old-line 2)) body)))
+         (context (code-review-forge-parse-json-pages
+                   (code-review-forge-github--inline-payload
+                    (append '(:old-path "beta.txt" :new-path "beta.txt"
+                              :old-line 1 :new-line 1)
+                            base)
+                    body))))
+    (should (equal (alist-get 'body added) body))
+    (should (equal (alist-get 'side added) "RIGHT"))
+    (should (= (alist-get 'line added) 3))
+    (should (equal (alist-get 'path added) "alpha.txt"))
+    (should (equal (alist-get 'commit_id added) "ccc"))
+    (should (equal (alist-get 'subject_type added) "line"))
+    (should (equal (alist-get 'side deleted) "LEFT"))
+    (should (= (alist-get 'line deleted) 2))
+    (should (equal (alist-get 'side context) "RIGHT"))
+    (should (= (alist-get 'line context) 1))
+    (should (equal (alist-get 'path context) "beta.txt")))
+  (let (calls)
+    (cl-letf (((symbol-function 'code-review-forge-github--require-repo)
+               #'code-review-test--github-repo)
+              ((symbol-function 'code-review-forge-run-async)
+               (lambda (program args callback &optional directory input)
+                 (push (list program args directory input) calls)
+                 (funcall callback "{\"id\":1}" nil)
+                 nil)))
+      (code-review-forge-post-inline-comment
+       'github 17
+       '(:old-path "alpha.txt" :new-path "alpha.txt" :new-line 3 :head-sha "ccc")
+       "nit" #'ignore "/repo")
+      (code-review-forge-post-reply
+       'github 17 "PRRT_add" "reply body" #'ignore "/repo")
+      (code-review-forge-post-general-note
+       'github 17 "general" #'ignore "/repo")
+      (code-review-forge-set-resolved
+       'github 17 "PRRT_add" t #'ignore "/repo")
+      (code-review-forge-set-resolved
+       'github 17 "PRRT_add" nil #'ignore "/repo")
+      (code-review-forge-edit-note
+       'github 17 "PRRT_add" 3 "edited" #'ignore "/repo")
+      (code-review-forge-edit-note
+       'github 17 "issue-comment:1" 1 "edited general" #'ignore "/repo")
+      (code-review-forge-delete-note
+       'github 17 "PRRT_add" 3 #'ignore "/repo")
+      (setq calls (nreverse calls))
+      (should (cl-every (lambda (call) (equal (car call) "gh")) calls))
+      (let ((inline (nth 0 calls)))
+        (should (equal (nth 2 (nth 1 inline)) "POST"))
+        (should (equal (car (last (nth 1 inline)))
+                       "repos/acme/widgets/pulls/17/comments"))
+        (should (equal (alist-get 'body
+                                  (code-review-forge-parse-json-pages (nth 3 inline)))
+                       "nit"))
+        (should (equal (nth 2 inline) "/repo")))
+      (let* ((reply (nth 1 calls))
+             (vars (alist-get 'variables
+                              (code-review-forge-parse-json-pages (nth 3 reply)))))
+        (should (member "graphql" (nth 1 reply)))
+        (should (string-search "addPullRequestReviewThreadReply" (nth 3 reply)))
+        (should (equal (alist-get 'threadId vars) "PRRT_add"))
+        (should (equal (alist-get 'body vars) "reply body")))
+      (should (equal (car (last (nth 1 (nth 2 calls))))
+                     "repos/acme/widgets/issues/17/comments"))
+      (let ((resolved (nth 3 calls))
+            (unresolved (nth 4 calls)))
+        (should (string-search "resolveReviewThread" (nth 3 resolved)))
+        (should-not (string-search "unresolveReviewThread" (nth 3 resolved)))
+        (should (string-search "unresolveReviewThread" (nth 3 unresolved))))
+      (should (equal (nth 2 (nth 1 (nth 5 calls))) "PATCH"))
+      (should (equal (car (last (nth 1 (nth 5 calls))))
+                     "repos/acme/widgets/pulls/comments/3"))
+      (should (equal (car (last (nth 1 (nth 6 calls))))
+                     "repos/acme/widgets/issues/comments/1"))
+      (should (equal (nth 1 (nth 7 calls))
+                     '("api" "-X" "DELETE" "repos/acme/widgets/pulls/comments/3")))
+      (should-not (nth 3 (nth 7 calls))))))
 
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here

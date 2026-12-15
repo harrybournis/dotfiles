@@ -21,6 +21,11 @@
   :type 'string
   :group 'code-review)
 
+(defcustom code-review-gh-executable "gh"
+  "Path or name of the GitHub CLI (`gh') executable."
+  :type 'string
+  :group 'code-review)
+
 (defcustom code-review-show-system-notes nil
   "Whether to include system-generated notes (e.g. commit/label events)."
   :type 'boolean
@@ -41,6 +46,11 @@
   head-sha
   web-url
   provider)
+
+(defun code-review-mr-label (mr)
+  "Return a short label for MR, such as \"MR !7\" or \"PR #7\"."
+  (format (if (eq (code-review-mr-provider mr) 'github) "PR #%s" "MR !%s")
+          (code-review-mr-id mr)))
 
 (cl-defstruct (code-review-note (:constructor code-review-note--create))
   "A single comment/note inside a review thread."
@@ -165,12 +175,18 @@ Signals a `user-error' if PROGRAM is missing or exits non-zero."
 
 ;;; Provider Detection & Generics
 
+(defun code-review-forge-remote-url (&optional directory)
+  "Return the origin URL for DIRECTORY, or the first remote's URL."
+  (let ((default-directory (or directory default-directory)))
+    (or (ignore-errors (magit-get "remote.origin.url"))
+        (when-let* ((remotes (ignore-errors (magit-list-remotes))))
+          (ignore-errors (magit-get "remote" (car remotes) "url"))))))
+
 (defun code-review-forge-detect-provider (&optional directory)
-  "Detect forge provider symbol (`gitlab' or `github') for DIRECTORY."
-  (let* ((default-directory (or directory default-directory))
-         (url (or (ignore-errors (magit-get "remote.origin.url"))
-                  (when-let* ((remotes (ignore-errors (magit-list-remotes))))
-                    (ignore-errors (magit-get "remote" (car remotes) "url"))))))
+  "Detect forge provider symbol (`gitlab' or `github') for DIRECTORY.
+A remote on `github.com' selects GitHub.  Every other remote, including
+GitLab and self-hosted GitLab, selects GitLab."
+  (let ((url (code-review-forge-remote-url directory)))
     (cond
      ((and url (string-match-p "github\\.com" url)) 'github)
      (t 'gitlab))))

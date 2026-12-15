@@ -15,8 +15,9 @@
 ;; - Toggleable old/new source file line numbers per diff hunk
 ;; - File reordering and file/hunk pinning, optionally also in another buffer or side frame
 ;; - Per-commit and per-range persistent review state
-;; - Posting, replying to, resolving, and reading MR comments.
-;;   Those commands are not bound; invoke them with `M-x':
+;; - Posting, replying to, resolving, and reading review comments on
+;;   GitLab (via `glab') and GitHub (via `gh').  Those commands are not
+;;   bound; invoke them with `M-x':
 ;;   `code-review-comment-new', `code-review-comment-reply',
 ;;   `code-review-comment-toggle-resolve', `code-review-comment-inspect'
 
@@ -33,6 +34,7 @@
 (require 'code-review-state)
 (require 'code-review-forge)
 (require 'code-review-forge-gitlab)
+(require 'code-review-forge-github)
 (require 'code-review-comments)
 
 ;;; Customization & Faces
@@ -362,8 +364,8 @@ Returns nil if TEXT is nil or empty."
   "Update buffer header line reflecting target and active view filters."
   (let* ((base (cond
                 (code-review--mr
-                 (format "Code Review: MR !%s — %s"
-                         (code-review-mr-id code-review--mr)
+                 (format "Code Review: %s — %s"
+                         (code-review-mr-label code-review--mr)
                          (or (code-review-mr-title code-review--mr) "")))
                 ((eq code-review--kind 'commit)
                  (format "Code Review: commit %s"
@@ -543,10 +545,10 @@ move to the next hunk, or to the next file when a file was marked."
       (when mr (setq code-review--mr mr))
       (setq code-review--threads threads)
       (code-review--rerender-from-cache)
-      (message "Loaded %d review thread%s for MR !%s"
+      (message "Loaded %d review thread%s for %s"
                (length threads)
                (if (= (length threads) 1) "" "s")
-               (code-review-mr-id (or mr code-review--mr)))))))
+               (code-review-mr-label (or mr code-review--mr)))))))
 
 (defun code-review--range-head-sha ()
   "Return the head commit SHA for the current review buffer, or nil."
@@ -1357,12 +1359,14 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
   (magit-with-toplevel
     (let* ((dir default-directory)
            (provider (code-review-forge-detect-provider dir))
+           (github-p (eq provider 'github))
            (chosen-iid
             (or iid
                 (let* ((mrs (code-review-forge-list-mrs-sync provider dir))
                        (branch (magit-get-current-branch)))
                   (unless mrs
-                    (user-error "No open merge requests found"))
+                    (user-error "No open %s found"
+                                (if github-p "pull requests" "merge requests")))
                   (let* ((sorted
                           (sort (copy-sequence mrs)
                                 (lambda (a b)
@@ -1371,15 +1375,17 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
                                        (not (equal (code-review-mr-source-branch b) branch))))))
                          (candidates
                           (mapcar (lambda (mr)
-                                    (cons (format "!%s  %s  (%s -> %s)  @%s"
-                                                  (code-review-mr-id mr)
+                                    (cons (format "%s  %s  (%s -> %s)  @%s"
+                                                  (code-review-mr-label mr)
                                                   (or (code-review-mr-title mr) "")
                                                   (or (code-review-mr-source-branch mr) "")
                                                   (or (code-review-mr-target-branch mr) "")
                                                   (or (code-review-mr-author mr) ""))
                                           (code-review-mr-id mr)))
                                   sorted))
-                         (choice (completing-read "Review MR: " candidates nil t)))
+                         (choice (completing-read
+                                  (if github-p "Review PR: " "Review MR: ")
+                                  candidates nil t)))
                     (cdr (assoc choice candidates))))))
            (mr (code-review-forge-get-mr-sync provider chosen-iid dir))
            (base (code-review-mr-base-sha mr))
@@ -1392,9 +1398,11 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
       (when (and base head
                  (or (not (magit-rev-verify base))
                      (not (magit-rev-verify head))))
-        (if (yes-or-no-p "MR commits are not present locally. Run `git fetch'? ")
+        (if (yes-or-no-p (format "%s commits are not present locally. Run `git fetch'? "
+                                 (if github-p "PR" "MR")))
             (magit-call-git "fetch")
-          (user-error "Cannot diff MR !%s without fetching its commits" chosen-iid)))
+          (user-error "Cannot diff %s without fetching its commits"
+                      (code-review-mr-label mr))))
       (let ((buf (code-review--setup-buffer 'range range nil nil nil mr)))
         (with-current-buffer buf
           (code-review-fetch-comments))

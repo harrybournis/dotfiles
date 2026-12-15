@@ -615,8 +615,8 @@ Only `add', `del', and `context' lines are commentable."
     (unless (and (stringp base) (not (string-empty-p base))
                  (stringp start) (not (string-empty-p start))
                  (stringp head) (not (string-empty-p head)))
-      (user-error "MR !%s has no diff SHAs; open it with `code-review-open-mr'"
-                  (code-review-mr-id mr)))
+      (user-error "%s has no diff SHAs; open it with `code-review-open-mr'"
+                  (code-review-mr-label mr)))
     (let* ((file (plist-get info :file))
            (sec (code-review-comments--file-section file))
            (source (and sec (cl-typep sec 'magit-file-section) (oref sec source))))
@@ -867,7 +867,7 @@ Invoke with `M-x'."
       (code-review-comment-compose
        (code-review-comment--compose-spec
         'general
-        :header (format "New comment on MR !%s" (code-review-mr-id mr)))))))
+        :header (format "New comment on %s" (code-review-mr-label mr)))))))
 
 (defun code-review-comment-reply ()
   "Compose a reply to the review thread at point.
