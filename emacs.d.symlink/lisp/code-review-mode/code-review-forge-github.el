@@ -310,6 +310,15 @@ is nil, the base branch tip is used instead."
   (concat (code-review-forge-github--endpoint owner repo "pulls")
           (or query "")))
 
+(defun code-review-forge-github--open-prs-query (&optional limit)
+  "Return the open pull-request list query string.
+When LIMIT is a positive integer, request that many (at most 100),
+most recently updated first."
+  (if (and (integerp limit) (> limit 0))
+      (format "?state=open&sort=updated&direction=desc&per_page=%d"
+              (min limit 100))
+    "?state=open&per_page=50"))
+
 (defun code-review-forge-github--merge-base-async (owner repo pull callback directory)
   "Resolve PULL's merge base, then call (CALLBACK MR ERR)."
   (let* ((base (alist-get 'sha (alist-get 'base pull)))
@@ -333,23 +342,25 @@ is nil, the base branch tip is used instead."
   (when (code-review-forge-github--json-array-p data)
     (delq nil (mapcar #'code-review-forge-github-parse-pr data))))
 
-(cl-defmethod code-review-forge-list-mrs ((_provider (eql github)) callback &optional directory)
+(cl-defmethod code-review-forge-list-mrs ((_provider (eql github)) callback &optional directory limit)
   "Asynchronously list open GitHub pull requests."
   (pcase-let ((`(,owner . ,repo) (code-review-forge-github--require-repo directory)))
     (code-review-forge-github--api-async
-     (code-review-forge-github--pulls-endpoint owner repo "?state=open&per_page=50")
+     (code-review-forge-github--pulls-endpoint
+      owner repo (code-review-forge-github--open-prs-query limit))
      (lambda (data err)
        (if err
            (funcall callback nil err)
          (funcall callback (code-review-forge-github--parse-pr-list data) nil)))
      nil directory)))
 
-(cl-defmethod code-review-forge-list-mrs-sync ((_provider (eql github)) &optional directory)
+(cl-defmethod code-review-forge-list-mrs-sync ((_provider (eql github)) &optional directory limit)
   "Synchronously list open GitHub pull requests."
   (pcase-let ((`(,owner . ,repo) (code-review-forge-github--require-repo directory)))
     (code-review-forge-github--parse-pr-list
      (code-review-forge-github--api-sync
-      (code-review-forge-github--pulls-endpoint owner repo "?state=open&per_page=50")
+      (code-review-forge-github--pulls-endpoint
+       owner repo (code-review-forge-github--open-prs-query limit))
       nil directory))))
 
 (cl-defmethod code-review-forge-get-mr ((_provider (eql github)) id callback &optional directory)

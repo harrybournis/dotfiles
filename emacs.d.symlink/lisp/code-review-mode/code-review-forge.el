@@ -191,11 +191,15 @@ GitLab and self-hosted GitLab, selects GitLab."
      ((and url (string-match-p "github\\.com" url)) 'github)
      (t 'gitlab))))
 
-(cl-defgeneric code-review-forge-list-mrs (provider callback &optional directory)
-  "Asynchronously list open MRs/PRs for PROVIDER and call (CALLBACK MRS ERR).")
+(cl-defgeneric code-review-forge-list-mrs (provider callback &optional directory limit)
+  "Asynchronously list open MRs/PRs for PROVIDER and call (CALLBACK MRS ERR).
+When LIMIT is a positive integer, ask for that many, most recently
+updated first.  Providers cap LIMIT at 100.")
 
-(cl-defgeneric code-review-forge-list-mrs-sync (provider &optional directory)
-  "Synchronously list open MRs/PRs for PROVIDER in DIRECTORY.")
+(cl-defgeneric code-review-forge-list-mrs-sync (provider &optional directory limit)
+  "Synchronously list open MRs/PRs for PROVIDER in DIRECTORY.
+When LIMIT is a positive integer, ask for that many, most recently
+updated first.  Providers cap LIMIT at 100.")
 
 (cl-defgeneric code-review-forge-get-mr (provider id callback &optional directory)
   "Asynchronously fetch MR/PR metadata for ID and call (CALLBACK MR ERR).")

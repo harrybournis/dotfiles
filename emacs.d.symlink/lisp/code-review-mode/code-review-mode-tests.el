@@ -752,12 +752,19 @@ Binary files pic.png and pic.png differ
                   (when (buffer-live-p buf) (kill-buffer buf))))))
 
           ;; Magit transient integration replaces "d" with code-review-dwim (idempotently)
+          (require 'magit-status)
           (code-review-setup-magit-integration)
           (code-review-setup-magit-integration)
           (let ((d-suffix (transient-get-suffix 'magit-diff "d"))
                 (D-suffix (transient-get-suffix 'magit-diff "D")))
             (should (eq (plist-get (cdr d-suffix) :command) 'code-review-dwim))
-            (should (eq (plist-get (cdr D-suffix) :command) 'magit-diff-dwim)))
+            (should (eq (plist-get (cdr D-suffix) :command) 'magit-diff-dwim))
+            (should (= (cl-count #'code-review-insert-recent-mrs
+                                 magit-status-sections-hook)
+                       1))
+            (let ((tail (memq #'code-review-insert-recent-mrs
+                              magit-status-sections-hook)))
+              (should (eq (cadr tail) #'magit-insert-untracked-files))))
 
           ;; magit-show-commit redirects single commit and highlighted commit range
           (unwind-protect
@@ -783,7 +790,9 @@ Binary files pic.png and pic.png differ
                             (should (eq code-review--kind 'range))
                             (should (equal code-review--target "HEAD~1..HEAD")))
                         (when (buffer-live-p buf) (kill-buffer buf)))))))
-            (code-review-teardown-magit-integration)))
+            (code-review-teardown-magit-integration)
+            (should-not (memq #'code-review-insert-recent-mrs
+                              magit-status-sections-hook))))
       (delete-directory dir t))))
 
 (ert-deftest code-review-test-wash-hook-narrowed-to-diff-in-commit-view ()
@@ -1991,6 +2000,138 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
       (should (equal (nth 1 (nth 7 calls))
                      '("api" "-X" "DELETE" "repos/acme/widgets/pulls/comments/3")))
       (should-not (nth 3 (nth 7 calls))))))
+
+(ert-deftest code-review-test-list-mrs-limit-sorts-by-updated ()
+  (let (endpoints)
+    (cl-letf (((symbol-function 'code-review-forge-run-async)
+               (lambda (_program args callback &rest _)
+                 (push (car (last args)) endpoints)
+                 (funcall callback "[]" nil)
+                 nil))
+              ((symbol-function 'code-review-forge-github--require-repo)
+               #'code-review-test--github-repo))
+      (code-review-forge-list-mrs 'gitlab #'ignore "/tmp" 5)
+      (code-review-forge-list-mrs 'github #'ignore "/tmp" 5)
+      (code-review-forge-list-mrs 'gitlab #'ignore "/tmp")
+      (should (equal (nreverse endpoints)
+                     '("projects/:fullpath/merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=5"
+                       "repos/acme/widgets/pulls?state=open&sort=updated&direction=desc&per_page=5"
+                       "projects/:fullpath/merge_requests?state=opened&per_page=50"))))))
+
+(ert-deftest code-review-test-status-mrs-async-and-cached ()
+  "Status lists recent MRs without waiting, then reuses them for the TTL."
+  (let* ((dir (make-temp-file "code-review-status-mrs-" t))
+         (default-directory (file-name-as-directory dir))
+         (code-review-status-mr-count 1)
+         (code-review-status-insert-mrs t)
+         (code-review-status-mr-cache-ttl 300)
+         (code-review--status-mr-cache (make-hash-table :test 'equal))
+         (code-review--status-mr-inflight (make-hash-table :test 'equal))
+         (magit-status-sections-hook '(code-review-insert-recent-mrs))
+         (magit-display-buffer-function
+          #'magit-display-buffer-same-window-except-diff-v1)
+         (calls 0)
+         callback)
+    (unwind-protect
+        (progn
+          (call-process "git" nil nil nil "init" "-b" "main")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (call-process "git" nil nil nil "remote" "add" "origin"
+                        "https://gitlab.example.com/acme/widgets.git")
+          (cl-letf (((symbol-function 'code-review-forge-list-mrs)
+                     (lambda (_provider cb &optional directory limit)
+                       (setq calls (1+ calls)
+                             callback cb)
+                       (should (= limit 1))
+                       (should (file-directory-p directory))
+                       nil)))
+            (let ((buf (magit-status-setup-buffer dir)))
+              (unwind-protect
+                  (progn
+                    (with-current-buffer buf
+                      (should (= calls 1))
+                      (should (string-match-p "Loading\\.\\.\\." (buffer-string)))
+                      (should-not (string-match-p "First title" (buffer-string))))
+                    (funcall callback
+                             (list (code-review-mr--create
+                                    :id 1 :title "First title" :provider 'gitlab
+                                    :source-branch "feat" :target-branch "main"
+                                    :author "ada")
+                                   (code-review-mr--create
+                                    :id 2 :title "Second title" :provider 'gitlab
+                                    :source-branch "other" :target-branch "main"))
+                             nil)
+                    (with-current-buffer buf
+                      (let ((text (buffer-string)))
+                        (should (string-match-p "Merge requests" text))
+                        (should (string-match-p "MR !1" text))
+                        (should (string-match-p "First title" text))
+                        (should (string-match-p "@ada" text))
+                        (should-not (string-match-p "Second title" text))
+                        (should-not (string-match-p "Loading\\.\\.\\." text)))
+                      (let (visited)
+                        (cl-letf (((symbol-function 'code-review-open-mr)
+                                   (lambda (&optional iid) (setq visited iid))))
+                          (goto-char (point-min))
+                          (re-search-forward "First title")
+                          (code-review-status-visit-mr)
+                          (should (= visited 1)))))
+                    (with-current-buffer buf (magit-refresh-buffer))
+                    (should (= calls 1))
+                    (let ((entry (gethash (with-current-buffer buf
+                                            (code-review--status-mr-key))
+                                          code-review--status-mr-cache)))
+                      (should entry)
+                      (setcar entry (- (float-time) 301)))
+                    (with-current-buffer buf
+                      (magit-refresh-buffer)
+                      (should (= calls 2))
+                      (should (string-match-p "First title" (buffer-string)))
+                      (should-not (string-match-p "Loading\\.\\.\\." (buffer-string))))
+                    (funcall callback
+                             (list (code-review-mr--create
+                                    :id 3 :title "Updated title" :provider 'gitlab
+                                    :source-branch "feat" :target-branch "main"))
+                             nil)
+                    (with-current-buffer buf
+                      (should (string-match-p "Updated title" (buffer-string)))
+                      (should-not (string-match-p "First title" (buffer-string))))
+                    (let ((entry (gethash (with-current-buffer buf
+                                            (code-review--status-mr-key))
+                                          code-review--status-mr-cache)))
+                      (setcar entry (- (float-time) 301)))
+                    (with-current-buffer buf (magit-refresh-buffer))
+                    (should (= calls 3))
+                    (funcall callback nil "glab failed: nope")
+                    (with-current-buffer buf
+                      (should (string-match-p "glab failed: nope" (buffer-string))))
+                    (with-current-buffer buf (magit-refresh-buffer))
+                    (should (= calls 3))
+                    (setq code-review-status-insert-mrs nil)
+                    (let ((entry (gethash (with-current-buffer buf
+                                            (code-review--status-mr-key))
+                                          code-review--status-mr-cache)))
+                      (setcar entry (- (float-time) 301)))
+                    (with-current-buffer buf (magit-refresh-buffer))
+                    (should (= calls 3))
+                    (with-current-buffer buf
+                      (should-not (string-match-p "Merge requests" (buffer-string))))
+                    (setq code-review-status-insert-mrs t)
+                    (setq code-review-status-mr-count 0)
+                    (with-current-buffer buf (magit-refresh-buffer))
+                    (should (= calls 3))
+                    (with-current-buffer buf
+                      (should-not (string-match-p "Merge requests" (buffer-string))))
+                    (setq code-review-status-mr-count 1)
+                    (call-process "git" nil nil nil "remote" "remove" "origin")
+                    (clrhash code-review--status-mr-cache)
+                    (with-current-buffer buf (magit-refresh-buffer))
+                    (should (= calls 3))
+                    (with-current-buffer buf
+                      (should-not (string-match-p "Loading\\.\\.\\." (buffer-string)))))
+                (when (buffer-live-p buf) (kill-buffer buf))))))
+      (delete-directory dir t))))
 
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here

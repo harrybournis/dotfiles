@@ -130,10 +130,19 @@
 
 ;;; Provider Method Implementations
 
-(cl-defmethod code-review-forge-list-mrs ((_provider (eql gitlab)) callback &optional directory)
+(defun code-review-forge-gitlab--open-mrs-endpoint (&optional limit)
+  "Return the open merge-request list endpoint.
+When LIMIT is a positive integer, request that many (at most 100),
+most recently updated first."
+  (if (and (integerp limit) (> limit 0))
+      (format "projects/:fullpath/merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=%d"
+              (min limit 100))
+    "projects/:fullpath/merge_requests?state=opened&per_page=50"))
+
+(cl-defmethod code-review-forge-list-mrs ((_provider (eql gitlab)) callback &optional directory limit)
   "Asynchronously list open GitLab MRs."
   (code-review-forge-gitlab--api-async
-   "projects/:fullpath/merge_requests?state=opened&per_page=50"
+   (code-review-forge-gitlab--open-mrs-endpoint limit)
    (lambda (data err)
      (if err
          (funcall callback nil err)
@@ -142,11 +151,11 @@
                 nil)))
    nil directory))
 
-(cl-defmethod code-review-forge-list-mrs-sync ((_provider (eql gitlab)) &optional directory)
+(cl-defmethod code-review-forge-list-mrs-sync ((_provider (eql gitlab)) &optional directory limit)
   "Synchronously list open GitLab MRs."
   (mapcar #'code-review-forge-gitlab--parse-mr
           (code-review-forge-gitlab--api-sync
-           "projects/:fullpath/merge_requests?state=opened&per_page=50"
+           (code-review-forge-gitlab--open-mrs-endpoint limit)
            nil directory)))
 
 (cl-defmethod code-review-forge-get-mr ((_provider (eql gitlab)) id callback &optional directory)

@@ -20,6 +20,11 @@
 ;;   bound; invoke them with `M-x':
 ;;   `code-review-comment-new', `code-review-comment-reply',
 ;;   `code-review-comment-toggle-resolve', `code-review-comment-inspect'
+;; - A Magit status section with the most recently updated open merge
+;;   requests.  The list is fetched in the background and reused for
+;;   `code-review-status-mr-cache-ttl' seconds, so status refresh does
+;;   not wait on the forge.  Set `code-review-status-insert-mrs' to nil
+;;   to leave the status buffer unchanged.
 
 ;;; Code:
 
@@ -80,6 +85,30 @@ and `magit-diff-dwim' remains available on `D'."
 When non-nil, pressing RET on a commit (or highlighted commit range) in
 Magit, as well as `magit-blame' and `d c', opens `code-review-mode'."
   :type 'boolean
+  :group 'code-review)
+
+(defcustom code-review-status-insert-mrs t
+  "Whether to list open merge requests in the Magit status buffer.
+When nil, `code-review-insert-recent-mrs' inserts nothing and does not
+contact the forge.  The next status refresh drops the section."
+  :type 'boolean
+  :group 'code-review)
+
+(defcustom code-review-status-mr-count 10
+  "Number of open merge requests listed in the Magit status buffer.
+The list is the most recently updated requests.  The forge is asked
+for at most 100.  Set `code-review-status-insert-mrs' to nil to omit
+the section.
+Applied by `code-review-insert-recent-mrs', which
+`code-review-setup-magit-integration' adds to `magit-status-sections-hook'."
+  :type 'natnum
+  :group 'code-review)
+
+(defcustom code-review-status-mr-cache-ttl 300
+  "Seconds to reuse the Magit status merge-request list before fetching again.
+A stale list stays on screen while a new one is fetched in the background.
+Status refresh never waits on the forge."
+  :type 'natnum
   :group 'code-review)
 
 (defcustom code-review-seen-badge "[seen]"
@@ -1410,6 +1439,181 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
           (code-review-fetch-comments))
         buf))))
 
+;;; Magit Status: Recent Merge Requests
+
+(defvar code-review--status-mr-cache (make-hash-table :test 'equal)
+  "Cache of recent merge requests, keyed by repository root.
+Each value is (TIME LIMIT KIND DATA).  KIND is `mrs' or `error'.
+DATA is the list of `code-review-mr' structs or an error string.
+LIMIT is how many were requested.")
+
+(defvar code-review--status-mr-inflight (make-hash-table :test 'equal)
+  "Repository roots with a merge-request list fetch in progress.")
+
+(defvar code-review--status-mrs-hook nil
+  "Non-nil when the status section should be on `magit-status-sections-hook'.")
+
+(defvar-keymap magit-code-review-mr-section-map
+  :doc "Keymap for a merge request line in the Magit status buffer."
+  "<remap> <magit-visit-thing>" #'code-review-status-visit-mr)
+
+(defun code-review--status-mr-key ()
+  "Return the cache key for the current repository, or nil."
+  (when-let* ((top (magit-toplevel)))
+    (file-name-as-directory (expand-file-name top))))
+
+(defun code-review--status-mr-limit ()
+  "Return how many merge requests to request, capped at the forge maximum."
+  (min (max (or code-review-status-mr-count 0) 0) 100))
+
+(defun code-review--status-mr-fresh-p (entry)
+  "Return non-nil if cache ENTRY can be shown without fetching."
+  (and entry
+       (> code-review-status-mr-cache-ttl 0)
+       (< (- (float-time) (nth 0 entry)) code-review-status-mr-cache-ttl)
+       (or (eq (nth 2 entry) 'error)
+           (>= (nth 1 entry) (code-review--status-mr-limit)))))
+
+(defun code-review--status-mr-heading (&optional mrs)
+  "Return the status heading for MRS, or for the current forge."
+  (if (eq (or (and mrs (code-review-mr-provider (car mrs)))
+              (code-review-forge-detect-provider))
+          'github)
+      "Pull requests"
+    "Merge requests"))
+
+(defun code-review--status-mr-line (mr)
+  "Return one status-buffer line for MR."
+  (let ((author (code-review-mr-author mr)))
+    (concat
+     (propertize (code-review-mr-label mr) 'font-lock-face 'magit-hash)
+     "  "
+     (or (code-review-mr-title mr) "")
+     "  ("
+     (propertize (or (code-review-mr-source-branch mr) "")
+                 'font-lock-face 'magit-branch-local)
+     " -> "
+     (propertize (or (code-review-mr-target-branch mr) "")
+                 'font-lock-face 'magit-branch-remote)
+     ")"
+     (when author
+       (concat "  "
+               (propertize (concat "@" author)
+                           'font-lock-face 'magit-log-author))))))
+
+(defun code-review--insert-status-mr-note (text face)
+  "Insert a merge-request section whose body is TEXT, faced with FACE."
+  (magit-insert-section (code-review-mrs)
+    (magit-insert-heading (code-review--status-mr-heading))
+    (insert (propertize (concat text "\n") 'font-lock-face face))
+    (insert ?\n)))
+
+(defun code-review--insert-status-mrs (kind data)
+  "Insert the status merge-request section for KIND and DATA."
+  (pcase kind
+    ('loading
+     (code-review--insert-status-mr-note "Loading..." 'magit-dimmed))
+    ('error
+     (code-review--insert-status-mr-note
+      (replace-regexp-in-string
+       "[[:space:]\n]+" " "
+       (string-trim (or data "Failed to list merge requests")))
+      'error))
+    ('mrs
+     (let ((mrs (seq-take (or data '()) code-review-status-mr-count)))
+       (when mrs
+         (magit-insert-section (code-review-mrs)
+           (magit-insert-heading (length mrs) (code-review--status-mr-heading mrs))
+           (dolist (mr mrs)
+             (magit-insert-section (code-review-mr (code-review-mr-id mr))
+               (insert (code-review--status-mr-line mr) ?\n)))
+           (insert ?\n)))))))
+
+(defun code-review--refresh-status-buffer (buf)
+  "Refresh Magit status buffer BUF if it is still live."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when (derived-mode-p 'magit-status-mode)
+        (magit-refresh-buffer)))))
+
+(defun code-review--refresh-status-buffers (key)
+  "Refresh Magit status buffers whose repository cache key is KEY.
+Defers the refresh when called from inside one, so a forge response that
+arrives while the status buffer is still being built cannot rebuild it."
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (and (derived-mode-p 'magit-status-mode)
+                   (equal (ignore-errors (code-review--status-mr-key)) key))
+          (if magit--refreshing-buffer-p
+              (run-with-timer 0 nil #'code-review--refresh-status-buffer buf)
+            (code-review--refresh-status-buffer buf)))))))
+
+(defun code-review--status-cache-store (key limit kind data)
+  "Store KIND and DATA for KEY, requested with LIMIT, and refresh status.
+Refresh only when the new entry is still fresh.  A zero TTL would
+otherwise refresh, see a stale entry, and fetch again."
+  (puthash key (list (float-time) limit kind data) code-review--status-mr-cache)
+  (remhash key code-review--status-mr-inflight)
+  (when (code-review--status-mr-fresh-p (gethash key code-review--status-mr-cache))
+    (code-review--refresh-status-buffers key)))
+
+(defun code-review--fetch-status-mrs (key)
+  "Fetch recent merge requests for repository KEY, unless one is in flight."
+  (unless (gethash key code-review--status-mr-inflight)
+    (puthash key t code-review--status-mr-inflight)
+    (let ((limit (code-review--status-mr-limit)))
+      (condition-case err
+          (code-review-forge-list-mrs
+           (code-review-forge-detect-provider key)
+           (lambda (mrs fetch-err)
+             (code-review--status-cache-store
+              key limit
+              (if fetch-err 'error 'mrs)
+              (if fetch-err fetch-err (or mrs '()))))
+           key
+           limit)
+        (error
+         (code-review--status-cache-store
+          key limit 'error (error-message-string err)))))))
+
+(defun code-review-insert-recent-mrs ()
+  "Insert the most recently updated open merge requests.
+The list is cached for `code-review-status-mr-cache-ttl' seconds.
+A missing or stale cache does not block the status refresh: cached
+rows are inserted immediately, and a new list is fetched afterwards.
+With no cache yet, a \"Loading...\" line is inserted until the fetch
+finishes.  RET on a request opens it with `code-review-open-mr'.
+Does nothing when `code-review-status-insert-mrs' is nil."
+  (when (and code-review-status-insert-mrs
+             (natnump code-review-status-mr-count)
+             (> code-review-status-mr-count 0)
+             (code-review-forge-remote-url))
+    (when-let* ((key (code-review--status-mr-key)))
+      (let* ((entry (gethash key code-review--status-mr-cache))
+             (fresh (code-review--status-mr-fresh-p entry)))
+        (if entry
+            (code-review--insert-status-mrs (nth 2 entry) (nth 3 entry))
+          (code-review--insert-status-mrs 'loading nil))
+        (unless fresh
+          (code-review--fetch-status-mrs key))))))
+
+(defun code-review-status-visit-mr ()
+  "Open the merge request at point in `code-review-mode'."
+  (interactive)
+  (let ((section (magit-current-section)))
+    (if (and section (eq (oref section type) 'code-review-mr))
+        (code-review-open-mr (oref section value))
+      (user-error "No merge request at point"))))
+
+(defun code-review--ensure-status-mrs-hook ()
+  "Add `code-review-insert-recent-mrs' once `magit-status' is loaded.
+Place it immediately before untracked files."
+  (when code-review--status-mrs-hook
+    (magit-add-section-hook 'magit-status-sections-hook
+                            #'code-review-insert-recent-mrs
+                            #'magit-insert-untracked-files)))
+
 ;;;###autoload
 (defun code-review-setup-magit-integration ()
   "Register `code-review-mode' commands in Magit.
@@ -1418,7 +1622,18 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
   to `D'.
 - When `code-review-replace-magit-show-commit' is non-nil, redirects
   `magit-show-commit' (including RET on commits or highlighted commit
-  ranges) to `code-review-mode'."
+  ranges) to `code-review-mode'.
+- Adds `code-review-insert-recent-mrs' to `magit-status-sections-hook',
+  immediately before untracked files.  That section lists the last
+  `code-review-status-mr-count' open merge requests without blocking
+  status refresh, and reuses the list for
+  `code-review-status-mr-cache-ttl' seconds.  Set
+  `code-review-status-insert-mrs' to nil to disable it."
+  (setq code-review--status-mrs-hook t)
+  (if (featurep 'magit-status)
+      (code-review--ensure-status-mrs-hook)
+    (with-eval-after-load 'magit-status
+      (code-review--ensure-status-mrs-hook)))
   (with-eval-after-load 'magit-diff
     (when code-review-replace-magit-diff-dwim
       (transient-replace-suffix 'magit-diff "d"
@@ -1441,8 +1656,10 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
 
 ;;;###autoload
 (defun code-review-teardown-magit-integration ()
-  "Remove `code-review-mode' advice on `magit-show-commit'."
+  "Remove `code-review-mode' advice on `magit-show-commit' and the status section."
   (interactive)
+  (setq code-review--status-mrs-hook nil)
+  (remove-hook 'magit-status-sections-hook #'code-review-insert-recent-mrs)
   (advice-remove 'magit-show-commit #'code-review--magit-show-commit-advice))
 
 ;;; Evil Integration
