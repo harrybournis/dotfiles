@@ -1787,7 +1787,7 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
     (should (= (alist-get 'line added) 3))
     (should (equal (alist-get 'path added) "alpha.txt"))
     (should (equal (alist-get 'commit_id added) "ccc"))
-    (should (equal (alist-get 'subject_type added) "line"))
+    (should-not (assq 'subject_type added))
     (should (equal (alist-get 'side deleted) "LEFT"))
     (should (= (alist-get 'line deleted) 2))
     (should (equal (alist-get 'side context) "RIGHT"))

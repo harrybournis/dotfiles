@@ -482,7 +482,12 @@ is nil, the base branch tip is used instead."
   "Return JSON for a new inline review comment BODY at POSITION.
 A line that exists only on the old side is sent as `LEFT'.  An added
 or context line is sent as `RIGHT' on the new line.  `commit_id' is
-the pull request head SHA."
+the pull request head SHA.
+
+Do not send `subject_type'.  GitHub's create-comment body is a oneOf:
+`line' with `side' is one alternative, and `subject_type' (used for
+file-level comments) is another.  Supplying both is rejected with
+HTTP 422."
   (let* ((old-line (plist-get position :old-line))
          (new-line (plist-get position :new-line))
          (left (and old-line (null new-line)))
@@ -498,8 +503,7 @@ the pull request head SHA."
                       (commit_id . ,(plist-get position :head-sha))
                       (path . ,path)
                       (line . ,line)
-                      (side . ,(if left "LEFT" "RIGHT"))
-                      (subject_type . "line")))))
+                      (side . ,(if left "LEFT" "RIGHT"))))))
 
 (defun code-review-forge-github--issue-thread-p (discussion-id)
   "Return non-nil if DISCUSSION-ID names a general issue comment."
