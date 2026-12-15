@@ -1105,6 +1105,8 @@ When called from the companion buffer, set the source buffer's display."
   "R" #'code-review-reset-state
   "] c" #'code-review-next-comment
   "[ c" #'code-review-previous-comment
+  "] t" #'code-review-next-comment-thread
+  "[ t" #'code-review-previous-comment-thread
   "c t" #'code-review-toggle-comments
   "c R" #'code-review-toggle-resolved-comments
   "c f" #'code-review-fetch-comments
@@ -1467,6 +1469,8 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
       "cf" #'code-review-fetch-comments
       "]c" #'code-review-next-comment
       "[c" #'code-review-previous-comment
+      "]t" #'code-review-next-comment-thread
+      "[t" #'code-review-previous-comment-thread
       "z"  nil
       "za" #'magit-section-toggle
       "zo" #'magit-section-show

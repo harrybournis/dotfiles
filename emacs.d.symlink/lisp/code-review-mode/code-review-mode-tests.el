@@ -1208,6 +1208,59 @@ Binary files pic.png and pic.png differ
                          '(magit-diff-context
                            magit-diff-context-highlight)))))))
 
+(ert-deftest code-review-test-comment-thread-navigation ()
+  "Next and previous thread land on each thread, including stacked ones."
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (setq code-review--threads
+           (append (code-review-test--sample-threads)
+                   (list (code-review-thread--create
+                          :id "t-add-2" :kind 'inline
+                          :old-path "alpha.txt" :new-path "alpha.txt"
+                          :old-line nil :new-line 3
+                          :resolvable-p t :resolved-p nil
+                          :notes (list (code-review-note--create
+                                        :id 99 :author "zoe" :body "Second thread"
+                                        :created-at "2026-12-01T11:00:00Z"))))))
+     (code-review--rerender-from-cache)
+     (goto-char (point-min))
+     (let (lines)
+       (dotimes (_ 8)
+         (let ((before (point)))
+           (code-review-next-comment-thread)
+           (when (> (point) before)
+             (push (buffer-substring-no-properties (pos-bol) (pos-eol)) lines))))
+       (setq lines (nreverse lines))
+       (should (= (length lines) 6))
+       (should (string-match-p "General MR note" (nth 0 lines)))
+       (should (string-match-p "Why delete line2" (nth 1 lines)))
+       (should (string-match-p "@bob" (nth 2 lines)))
+       (should (string-match-p "@zoe" (nth 3 lines)))
+       (should (string-match-p "@eve" (nth 4 lines)))
+       (should (string-match-p "Stale thread" (nth 5 lines)))
+       (should-not (invisible-p (point))))
+     (code-review-previous-comment-thread)
+     (should (string-match-p "@eve"
+                             (buffer-substring-no-properties (pos-bol) (pos-eol))))
+     (goto-char (point-min))
+     (code-review-next-comment-thread)
+     (code-review-next-comment-thread)
+     (code-review-next-comment-thread)
+     (forward-line 2)
+     (code-review-previous-comment-thread)
+     (should (string-match-p "@bob"
+                             (buffer-substring-no-properties (pos-bol) (pos-eol))))
+     (let ((hunk (magit-current-section)))
+       (magit-section-hide hunk)
+       (goto-char (point-min))
+       (code-review-next-comment-thread)
+       (code-review-next-comment-thread)
+       (should (string-match-p "Why delete line2"
+                               (buffer-substring-no-properties (pos-bol) (pos-eol))))
+       (should-not (invisible-p (point)))
+       (should-not (oref hunk hidden))))))
+
 (ert-deftest code-review-test-comment-navigation ()
   (code-review-test--with-washed-buffer
    code-review-test--sample-diff

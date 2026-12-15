@@ -344,8 +344,10 @@ is hidden."
                (rendered
                 (delq nil
                       (mapcar (lambda (th)
-                                (code-review-comments--format-thread-overlay
-                                 th resolved-mode))
+                                (let ((text (code-review-comments--format-thread-overlay
+                                             th resolved-mode)))
+                                  (and text
+                                       (propertize text 'code-review-thread th))))
                               threads))))
           (when (and rendered (integerp eol) (<= eol (point-max)))
             (goto-char eol)
@@ -363,6 +365,7 @@ is hidden."
                        'keymap (get-text-property src 'keymap)
                        'rear-nonsticky '(code-review-comment-line
                                          code-review-threads
+                                         code-review-thread
                                          keymap)))))
           (code-review-comments--apply-resolved-mark eol threads))))))
 
@@ -538,6 +541,87 @@ extends to the window edge."
     (if prev
         (goto-char prev)
       (message "No previous review comment"))))
+
+(defun code-review-comments--thread-body-pos (pos)
+  "Return the first line of the inline thread whose text starts at POS.
+A formatted inline thread begins with a newline, so POS is the end of
+the anchored diff line or of the previous thread."
+  (save-excursion
+    (goto-char pos)
+    (when (eq (char-after) ?\n)
+      (forward-line 1))
+    (point)))
+
+(defun code-review-comments--thread-positions ()
+  "Return ordered positions of comment threads in the current buffer.
+Each position is the first line of a thread.  Inline threads carry the
+`code-review-thread' text property; general and outdated threads are
+`comment-thread' sections.  Hidden threads are included."
+  (let ((positions nil)
+        (pos (point-min)))
+    (while (setq pos (text-property-not-all
+                      pos (point-max) 'code-review-thread nil))
+      (push (code-review-comments--thread-body-pos pos) positions)
+      (setq pos (or (next-single-property-change pos 'code-review-thread)
+                    (point-max))))
+    (when magit-root-section
+      (cl-labels ((walk (sec)
+                    (when sec
+                      (when (and (eq (oref sec type) 'comment-thread)
+                                 (not (get-text-property (oref sec start)
+                                                         'code-review-thread)))
+                        (push (oref sec start) positions))
+                      (dolist (c (oref sec children))
+                        (walk c)))))
+        (walk magit-root-section)))
+    (seq-uniq (sort positions #'<))))
+
+(defun code-review-comments--reveal-pos (pos)
+  "Show any section body that hides POS."
+  (let ((sec (get-text-property pos 'magit-section)))
+    (when (eieio-object-p sec)
+      (let (parents)
+        (let ((parent (oref sec parent)))
+          (while parent
+            (push parent parents)
+            (setq parent (oref parent parent))))
+        (dolist (parent parents)
+          (when (oref parent hidden)
+            (magit-section-show parent)))
+        (when (and (oref sec hidden)
+                   (slot-boundp sec 'content)
+                   (oref sec content)
+                   (>= pos (oref sec content))
+                   (< pos (or (oref sec end) (point-max))))
+          (magit-section-show sec))))))
+
+(defun code-review-comments--goto-thread (pos)
+  "Move point to the comment thread at POS, revealing it if folded."
+  (code-review-comments--reveal-pos pos)
+  (goto-char pos))
+
+(defun code-review-next-comment-thread ()
+  "Jump to the next comment thread in the current buffer.
+Point lands on the first line of that thread.  A folded hunk, file,
+or outdated section that contains the thread is expanded."
+  (interactive)
+  (let ((next (seq-find (lambda (pos) (> pos (point)))
+                        (code-review-comments--thread-positions))))
+    (if next
+        (code-review-comments--goto-thread next)
+      (message "No next comment thread"))))
+
+(defun code-review-previous-comment-thread ()
+  "Jump to the previous comment thread in the current buffer.
+Point lands on the first line of that thread.  From inside a thread,
+this returns to that thread's first line.  A folded section that
+contains the thread is expanded."
+  (interactive)
+  (let ((prev (car (last (seq-filter (lambda (pos) (< pos (point)))
+                                     (code-review-comments--thread-positions))))))
+    (if prev
+        (code-review-comments--goto-thread prev)
+      (message "No previous comment thread"))))
 
 (defvar-local code-review--comment-wrap-width nil
   "Column width the current buffer's comments were wrapped to.")
