@@ -1150,7 +1150,8 @@ When called from the companion buffer, set the source buffer's display."
   "<remap> <magit-section-show-level-3>"     #'code-review-section-show-level-3
   "<remap> <magit-section-show-level-3-all>" #'code-review-section-show-level-3-all
   "<remap> <magit-section-show-level-4>"     #'code-review-section-show-level-4
-  "<remap> <magit-section-show-level-4-all>" #'code-review-section-show-level-4-all)
+  "<remap> <magit-section-show-level-4-all>" #'code-review-section-show-level-4-all
+  "<remap> <magit-browse-thing>"             #'code-review-browse-mr)
 
 (define-derived-mode code-review-mode magit-diff-mode "Code-Review"
   "Major mode for code review diffs derived from `magit-diff-mode'.
@@ -1455,7 +1456,8 @@ LIMIT is how many were requested.")
 
 (defvar-keymap magit-code-review-mr-section-map
   :doc "Keymap for a merge request line in the Magit status buffer."
-  "<remap> <magit-visit-thing>" #'code-review-status-visit-mr)
+  "<remap> <magit-visit-thing>" #'code-review-status-visit-mr
+  "<remap> <magit-browse-thing>" #'code-review-browse-mr)
 
 (defun code-review--status-mr-key ()
   "Return the cache key for the current repository, or nil."
@@ -1584,6 +1586,7 @@ A missing or stale cache does not block the status refresh: cached
 rows are inserted immediately, and a new list is fetched afterwards.
 With no cache yet, a \"Loading...\" line is inserted until the fetch
 finishes.  RET on a request opens it with `code-review-open-mr'.
+`C-c C-o' opens that request in a browser.
 Does nothing when `code-review-status-insert-mrs' is nil."
   (when (and code-review-status-insert-mrs
              (natnump code-review-status-mr-count)
@@ -1598,6 +1601,14 @@ Does nothing when `code-review-status-insert-mrs' is nil."
         (unless fresh
           (code-review--fetch-status-mrs key))))))
 
+(defun code-review--cached-status-mr (id)
+  "Return the cached status merge request whose id is ID, or nil."
+  (let* ((key (code-review--status-mr-key))
+         (entry (and key (gethash key code-review--status-mr-cache))))
+    (when (and entry (eq (nth 2 entry) 'mrs))
+      (seq-find (lambda (mr) (equal (code-review-mr-id mr) id))
+                (nth 3 entry)))))
+
 (defun code-review-status-visit-mr ()
   "Open the merge request at point in `code-review-mode'."
   (interactive)
@@ -1605,6 +1616,34 @@ Does nothing when `code-review-status-insert-mrs' is nil."
     (if (and section (eq (oref section type) 'code-review-mr))
         (code-review-open-mr (oref section value))
       (user-error "No merge request at point"))))
+
+(defun code-review-browse-mr ()
+  "Open a merge request in a browser.
+On a Magit status request line, browse that request.  Magit binds this
+to `C-c C-o' there.  In a review buffer, browse the associated request
+when point is not already on a URL; otherwise use `magit-browse-thing'."
+  (interactive)
+  (let* ((section (magit-current-section))
+         (status-mr (and section
+                         (eq (oref section type) 'code-review-mr)
+                         (code-review--cached-status-mr (oref section value))))
+         (status-url (and status-mr (code-review-mr-web-url status-mr)))
+         (buffer-url (and (eq major-mode 'code-review-mode)
+                          code-review--mr
+                          (code-review-mr-web-url code-review--mr))))
+    (cond
+     ((and (stringp status-url) (not (string-empty-p status-url)))
+      (browse-url status-url))
+     ((and section (eq (oref section type) 'code-review-mr))
+      (user-error "No URL for this merge request"))
+     ((thing-at-point 'url t)
+      (call-interactively #'magit-browse-thing))
+     ((and (stringp buffer-url) (not (string-empty-p buffer-url)))
+      (browse-url buffer-url))
+     ((eq major-mode 'code-review-mode)
+      (call-interactively #'magit-browse-thing))
+     (t
+      (user-error "No merge request at point")))))
 
 (defun code-review--ensure-status-mrs-hook ()
   "Add `code-review-insert-recent-mrs' once `magit-status' is loaded.

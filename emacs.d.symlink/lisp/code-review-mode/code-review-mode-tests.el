@@ -2001,6 +2001,22 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                      '("api" "-X" "DELETE" "repos/acme/widgets/pulls/comments/3")))
       (should-not (nth 3 (nth 7 calls))))))
 
+(ert-deftest code-review-test-browse-mr-from-review-buffer ()
+  (with-temp-buffer
+    (setq major-mode 'code-review-mode
+          code-review--mr
+          (code-review-mr--create
+           :id 7 :provider 'gitlab
+           :web-url "https://gitlab.example.com/acme/widgets/-/merge_requests/7"))
+    (let (browsed)
+      (cl-letf (((symbol-function 'browse-url)
+                 (lambda (url &rest _) (setq browsed url)))
+                ((symbol-function 'magit-current-section) (lambda () nil))
+                ((symbol-function 'thing-at-point) (lambda (&rest _) nil)))
+        (code-review-browse-mr))
+      (should (equal browsed
+                     "https://gitlab.example.com/acme/widgets/-/merge_requests/7")))))
+
 (ert-deftest code-review-test-list-mrs-limit-sorts-by-updated ()
   (let (endpoints)
     (cl-letf (((symbol-function 'code-review-forge-run-async)
@@ -2057,7 +2073,8 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                              (list (code-review-mr--create
                                     :id 1 :title "First title" :provider 'gitlab
                                     :source-branch "feat" :target-branch "main"
-                                    :author "ada")
+                                    :author "ada"
+                                    :web-url "https://gitlab.example.com/acme/widgets/-/merge_requests/1")
                                    (code-review-mr--create
                                     :id 2 :title "Second title" :provider 'gitlab
                                     :source-branch "other" :target-branch "main"))
@@ -2076,7 +2093,13 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                           (goto-char (point-min))
                           (re-search-forward "First title")
                           (code-review-status-visit-mr)
-                          (should (= visited 1)))))
+                          (should (= visited 1))))
+                      (let (browsed)
+                        (cl-letf (((symbol-function 'browse-url)
+                                   (lambda (url &rest _) (setq browsed url))))
+                          (code-review-browse-mr))
+                        (should (equal browsed
+                                       "https://gitlab.example.com/acme/widgets/-/merge_requests/1"))))
                     (with-current-buffer buf (magit-refresh-buffer))
                     (should (= calls 1))
                     (let ((entry (gethash (with-current-buffer buf
