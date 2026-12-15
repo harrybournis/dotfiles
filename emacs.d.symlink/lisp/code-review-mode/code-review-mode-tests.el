@@ -171,6 +171,41 @@ index 3333333..4444444 100644
        (magit-section-toggle h1)
        (should-not (oref h1 hidden))))))
 
+(ert-deftest code-review-test-toggle-seen-moves-to-next-item ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((files (code-review-test--find-file-sections))
+            (alpha (nth 0 files))
+            (beta (nth 1 files))
+            (hunks (code-review-test--find-hunk-sections alpha))
+            (h1 (nth 0 hunks))
+            (h2 (nth 1 hunks))
+            (beta-hunk (car (code-review-test--find-hunk-sections beta))))
+       ;; Next hunk in the same file
+       (goto-char (oref h1 start))
+       (code-review-toggle-seen)
+       (should (= (point) (oref h2 start)))
+       ;; Next hunk is in the following file
+       (code-review-toggle-seen)
+       (should (= (point) (oref beta-hunk start)))
+       ;; Last hunk: stay on its heading
+       (code-review-toggle-seen)
+       (should (code-review--section-seen-p beta-hunk))
+       (should (= (point) (oref beta-hunk start)))
+       ;; Clearing seen does not move
+       (code-review-toggle-seen)
+       (should-not (code-review--section-seen-p beta-hunk))
+       (should (= (point) (oref beta-hunk start)))
+       ;; Marking a file moves to the next file
+       (goto-char (oref alpha start))
+       (code-review-toggle-seen)
+       (should (= (point) (oref beta start)))
+       ;; Last file: stay on it
+       (code-review-toggle-seen)
+       (should (code-review--section-seen-p beta))
+       (should (= (point) (oref beta start)))))))
+
 (ert-deftest code-review-test-remaps-present ()
   (code-review-test--with-washed-buffer
    code-review-test--sample-diff
@@ -283,7 +318,7 @@ new file mode 100644
        (should (equal (code-review-test--line-number-labels)
                       '("      1 ")))))))
 
-;;; Iteration 3 Tests: Raw Diff Splitting, Reordering, Pinning, Pinned Views
+;;; Iteration 3 Tests: Raw Diff Splitting, Reordering, Pinning, Pinned Display
 
 (defconst code-review-test--three-file-diff
   "diff --git alpha.txt alpha.txt
@@ -403,69 +438,119 @@ Binary files pic.png and pic.png differ
      (should (equal (code-review-test--file-names)
                     '("beta.txt" "gamma.txt" "alpha.txt"))))))
 
-(ert-deftest code-review-test-pinned-only-overlay-filter ()
-  (let ((code-review-pinned-view-style 'overlay))
-    (code-review-test--with-washed-buffer
-     code-review-test--three-file-diff
-     (lambda ()
-       ;; Pin second hunk of alpha.txt only
-       (let* ((alpha (nth 0 (code-review-test--find-file-sections)))
-              (h2 (nth 1 (code-review-test--find-hunk-sections alpha))))
-         (goto-char (oref h2 start))
-         (code-review-toggle-pin))
-       ;; Enable overlay filter
-       (code-review-toggle-pinned-only)
-       (should code-review--pinned-only)
-       (should (memq 'code-review-pin-filter buffer-invisibility-spec))
-       (let* ((files (code-review-test--find-file-sections))
-              (alpha (nth 0 files))
-              (beta (nth 1 files))
-              (gamma (nth 2 files))
-              (alpha-hunks (code-review-test--find-hunk-sections alpha)))
-         ;; alpha heading visible, pinned hunk (now #0) visible, unpinned hunk (#1) hidden
-         (should-not (invisible-p (oref alpha start)))
-         (should-not (invisible-p (oref (nth 0 alpha-hunks) start)))
-         (should (invisible-p (oref (nth 1 alpha-hunks) start)))
-         (should (eq (get-char-property (oref (nth 1 alpha-hunks) start) 'invisible)
-                     'code-review-pin-filter))
-         ;; beta and gamma completely hidden
-         (should (invisible-p (oref beta start)))
-         (should (invisible-p (oref gamma start))))
-       ;; Toggle off restores visibility
-       (code-review-toggle-pinned-only)
-       (should-not code-review--pinned-only)
-       (should-not (memq 'code-review-pin-filter buffer-invisibility-spec))))))
+(ert-deftest code-review-test-order-blocks-pinned-only ()
+  (let* ((parsed (code-review-diff-parse-raw code-review-test--three-file-diff))
+         (alpha (car (code-review-diff-parsed-files parsed)))
+         (h2-key (car (nth 1 (code-review-diff-file-block-hunks alpha))))
+         (pinned (list '(file . "gamma.txt") h2-key))
+         (only (code-review-diff-order-blocks parsed pinned nil 'only))
+         (only-t (code-review-diff-order-blocks parsed pinned nil t)))
+    (should (equal only-t only))
+    (should (string-match-p "diff --git gamma.txt" only))
+    (should (string-match-p "@@ -20,2 \\+21,3 @@" only))
+    (should-not (string-match-p "diff --git beta.txt" only))))
 
-(ert-deftest code-review-test-pinned-only-separate-buffer ()
-  (let ((code-review-pinned-view-style 'buffer))
-    (code-review-test--with-washed-buffer
-     code-review-test--three-file-diff
-     (lambda ()
-       ;; Pin gamma.txt and second hunk of alpha.txt
-       (goto-char (oref (nth 2 (code-review-test--find-file-sections)) start))
-       (code-review-toggle-pin)
-       (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
-              (h2 (nth 1 (code-review-test--find-hunk-sections alpha))))
-         (goto-char (oref h2 start))
-         (code-review-toggle-pin))
-       (let ((pinned-buf (save-window-excursion (code-review-toggle-pinned-only))))
-         (unwind-protect
+(ert-deftest code-review-test-pinned-display-buffer ()
+  (code-review-test--with-washed-buffer
+   code-review-test--three-file-diff
+   (lambda ()
+     (code-review-set-pinned-display 'buffer)
+     (goto-char (oref (nth 2 (code-review-test--find-file-sections)) start))
+     (code-review-toggle-pin)
+     (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
+            (h2 (nth 1 (code-review-test--find-hunk-sections alpha))))
+       (goto-char (oref h2 start))
+       (code-review-toggle-pin))
+     ;; Pins stay in this buffer, ordered first.
+     (should (equal (code-review-test--file-names)
+                    '("gamma.txt" "alpha.txt" "beta.txt")))
+     (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
+            (hunks (code-review-test--find-hunk-sections alpha)))
+       (should (= (length hunks) 2))
+       (should (equal (oref (car hunks) from-range) '(20 2))))
+     (should-not (string-match-p "Return to this buffer" (buffer-string)))
+     (let ((pinned-buf code-review--pinned-buffer)
+           (source (current-buffer)))
+       (unwind-protect
+           (progn
+             (should (buffer-live-p pinned-buf))
              (with-current-buffer pinned-buf
                (should code-review--pinned-buffer-p)
-               ;; Only gamma.txt and alpha.txt appear (beta.txt excluded)
                (should (equal (code-review-test--file-names)
                               '("gamma.txt" "alpha.txt")))
-               ;; alpha.txt only contains its single pinned hunk
                (let* ((alpha (nth 1 (code-review-test--find-file-sections)))
                       (hunks (code-review-test--find-hunk-sections alpha)))
                  (should (= (length hunks) 1))
-                 (should (equal (oref (car hunks) from-range) '(20 2))))
-               ;; Unpinning gamma.txt in companion buffer updates shared state & removes it
-               (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
-               (code-review-toggle-pin)
-               (should (equal (code-review-test--file-names) '("alpha.txt"))))
+                 (should (equal (oref (car hunks) from-range) '(20 2)))))
+             (with-current-buffer source
+               (code-review-set-pinned-display 'top)
+               (should (eq code-review--pinned-display 'top))
+               (should-not (buffer-live-p pinned-buf))
+               (should (equal (code-review-test--file-names)
+                              '("gamma.txt" "alpha.txt" "beta.txt")))))
+         (when (buffer-live-p pinned-buf)
+           (kill-buffer pinned-buf)))))))
+
+(ert-deftest code-review-test-pinned-display-frame-fallback ()
+  (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) nil)))
+    (code-review-test--with-washed-buffer
+     code-review-test--three-file-diff
+     (lambda ()
+       (code-review-set-pinned-display 'frame)
+       (goto-char (oref (nth 2 (code-review-test--find-file-sections)) start))
+       (code-review-toggle-pin)
+       (should (equal (code-review-test--file-names)
+                      '("gamma.txt" "alpha.txt" "beta.txt")))
+       (should-not (string-match-p "Return to this buffer" (buffer-string)))
+       (should-not (frame-live-p code-review--pinned-frame))
+       (let ((pinned-buf code-review--pinned-buffer))
+         (unwind-protect
+             (progn
+               (should (buffer-live-p pinned-buf))
+               (with-current-buffer pinned-buf
+                 (should (equal (code-review-test--file-names) '("gamma.txt")))))
            (when (buffer-live-p pinned-buf)
              (kill-buffer pinned-buf))))))))
+
+(ert-deftest code-review-test-pinned-frame-geometry ()
+  (let* ((code-review-pinned-frame-width 0.34)
+         (window (selected-window))
+         (edges (window-pixel-edges window))
+         (geom (code-review--pinned-frame-geometry window))
+         (win-w (- (nth 2 edges) (nth 0 edges)))
+         (win-h (- (nth 3 edges) (nth 1 edges))))
+    (should (= (length geom) 4))
+    (should (= (nth 0 geom) (- (nth 2 edges)
+                               (max 1 (min win-w (round (* 0.34 win-w)))))))
+    (should (= (nth 1 geom) (nth 1 edges)))
+    (should (= (nth 2 geom) (max 1 (min win-w (round (* 0.34 win-w))))))
+    (should (= (nth 3 geom) (max 1 win-h)))))
+
+(ert-deftest code-review-test-pinned-frame-live ()
+  (skip-unless (display-graphic-p))
+  (code-review-test--with-washed-buffer
+   code-review-test--three-file-diff
+   (lambda ()
+     (display-buffer (current-buffer))
+     (code-review-set-pinned-display 'frame)
+     (goto-char (oref (nth 2 (code-review-test--find-file-sections)) start))
+     (code-review-toggle-pin)
+     (unwind-protect
+         (progn
+           (should (equal (car (code-review-test--file-names)) "gamma.txt"))
+           (should (string-match-p "alpha.txt" (buffer-string)))
+           (should (frame-live-p code-review--pinned-frame))
+           (should (eq (frame-parent code-review--pinned-frame)
+                       (window-frame (get-buffer-window (current-buffer) t))))
+           (let ((frame code-review--pinned-frame))
+             (code-review-set-pinned-display 'top)
+             (should-not (frame-live-p frame))
+             (should (eq code-review--pinned-display 'top))
+             (should (equal (car (code-review-test--file-names)) "gamma.txt"))))
+       (when (frame-live-p code-review--pinned-frame)
+         (delete-frame code-review--pinned-frame))
+       (when (buffer-live-p code-review--pinned-buffer)
+         (kill-buffer code-review--pinned-buffer))))))
 
 ;;; Iteration 4 Tests: State Persistence, Canonical Keys, LRU Pruning
 
@@ -897,11 +982,22 @@ Binary files pic.png and pic.png differ
 
 ;;; Forge Iteration 2 Tests: Inline Overlays, Sections, Navigation & MR Launcher
 
-(defun code-review-test--comment-overlays ()
-  "Return sorted list of inline review comment overlays in current buffer."
-  (let ((ovs (seq-filter (lambda (ov) (overlay-get ov 'code-review-comment))
-                         (overlays-in (point-min) (point-max)))))
-    (sort ovs (lambda (a b) (< (overlay-start a) (overlay-start b))))))
+(defun code-review-test--inline-comments ()
+  "Return inline comment blocks as (ANCHOR-LINE . TEXT), buffer order."
+  (let ((blocks nil)
+        (pos (point-min)))
+    (while (setq pos (text-property-not-all
+                      pos (point-max) 'code-review-comment-line nil))
+      (let ((end (or (text-property-not-all
+                      pos (point-max) 'code-review-comment-line t)
+                     (point-max))))
+        (push (cons (save-excursion
+                      (goto-char pos)
+                      (buffer-substring-no-properties (pos-bol) (pos-eol)))
+                    (buffer-substring-no-properties pos end))
+              blocks)
+        (setq pos end)))
+    (nreverse blocks)))
 
 (defun code-review-test--sample-threads ()
   "Return mixed inline (add/del/context/outdated/resolved) and general threads."
@@ -952,32 +1048,55 @@ Binary files pic.png and pic.png differ
                   :id 6 :author "frank" :body "Stale thread body"
                   :created-at "2026-12-01T10:05:00Z")))))
 
+(ert-deftest code-review-test-comment-lines-wrap-to-width ()
+  (let ((word (make-string 50 ?a))
+        (parts (code-review-comments--break-line "one two three four five six" 10)))
+    (should (equal (apply #'concat (code-review-comments--hard-break word 10)) word))
+    (should (cl-every (lambda (part) (<= (string-width part) 10))
+                      (code-review-comments--hard-break word 10)))
+    (should (> (length parts) 1))
+    (should (cl-every (lambda (part) (<= (string-width part) 10)) parts)))
+  (cl-letf (((symbol-function 'code-review-comments--wrap-columns) (lambda () 24)))
+    (let ((text (code-review-comments--format-body-lines (make-string 80 ?b) "  │ ")))
+      (dolist (line (split-string text "\n" t))
+        (should (<= (string-width line) 24))))))
+
 (ert-deftest code-review-test-inline-comments-and-sections ()
   (code-review-test--with-washed-buffer
    code-review-test--sample-diff
    (lambda ()
      (setq code-review--threads (code-review-test--sample-threads))
      (code-review--rerender-from-cache)
-     ;; 3 matched inline overlays: -line2, +line2b, context foo
-     (let ((ovs (code-review-test--comment-overlays)))
-       (should (= (length ovs) 3))
-       ;; Verify each overlay is anchored to the exact expected diff line
-       (let ((anchored-lines
-              (mapcar (lambda (ov)
-                        (save-excursion
-                          (goto-char (overlay-start ov))
-                          (buffer-substring-no-properties (pos-bol) (pos-eol))))
-                      ovs)))
-         (should (equal anchored-lines '("-line2" "+line2b" " foo"))))
+     ;; 3 matched inline comments: -line2, +line2b, context foo
+     (let ((comments (code-review-test--inline-comments)))
+       (should (= (length comments) 3))
+       (should (equal (mapcar #'car comments) '("-line2" "+line2b" " foo")))
        ;; Default resolved mode is 'collapsed -> 1-line summary for -line2
-       (let ((res-str (substring-no-properties (overlay-get (nth 0 ovs) 'after-string))))
+       (let ((res-str (substring-no-properties (cdr (nth 0 comments)))))
          (should (string-search "[resolved]" res-str))
          (should-not (string-search "┌─" res-str)))
        ;; Unresolved thread with reply shows full box and reply
-       (let ((add-str (substring-no-properties (overlay-get (nth 1 ovs) 'after-string))))
+       (let ((add-str (substring-no-properties (cdr (nth 1 comments)))))
          (should (string-search "@bob" add-str))
          (should (string-search "@alice" add-str))
-         (should (string-search "Check line2b edge case" add-str))))
+         (should (string-search "Check line2b edge case" add-str)))
+       ;; Comment rows are real lines, so motion can enter and leave them.
+       (goto-char (point-min))
+       (re-search-forward "^\\+line2b")
+       (forward-line 1)
+       (should (get-text-property (point) 'code-review-comment-line))
+       (while (and (not (eobp))
+                   (get-text-property (point) 'code-review-comment-line))
+         (forward-line 1))
+       (should (equal (buffer-substring-no-properties (pos-bol) (pos-eol))
+                      " line3"))
+       (let* ((hunk (magit-diff--hunk-section))
+              (with-comments (magit-diff-hunk-line hunk nil)))
+         (code-review-toggle-comments)
+         (goto-char (point-min))
+         (re-search-forward "^ line3")
+         (should (equal (magit-diff-hunk-line hunk nil) with-comments))
+         (code-review-toggle-comments)))
 
      ;; General MR Discussion and Outdated sections exist in buffer
      (let ((text (buffer-substring-no-properties (point-min) (point-max))))
@@ -990,24 +1109,70 @@ Binary files pic.png and pic.png differ
      (code-review-toggle-resolved-comments)
      (should (eq code-review--show-resolved-comments 'expanded))
      (let ((res-str (substring-no-properties
-                     (overlay-get (car (code-review-test--comment-overlays)) 'after-string))))
+                     (cdr (car (code-review-test--inline-comments))))))
        (should (string-search "┌─" res-str)))
 
      (code-review-toggle-resolved-comments)
      (should (eq code-review--show-resolved-comments 'hidden))
-     ;; Resolved overlay removed -> only 2 inline overlays left
-     (should (= (length (code-review-test--comment-overlays)) 2))
+     ;; Resolved comment removed -> only 2 inline comments left
+     (should (= (length (code-review-test--inline-comments)) 2))
 
      ;; Toggle all inline comments off & back on
      (code-review-toggle-comments)
-     (should (null (code-review-test--comment-overlays)))
+     (should (null (code-review-test--inline-comments)))
      (code-review-toggle-comments)
-     (should (= (length (code-review-test--comment-overlays)) 2))
+     (should (= (length (code-review-test--inline-comments)) 2))
 
-     ;; Reordering files preserves comment overlays cleanly without duplicates
+     ;; Reordering files preserves comment lines cleanly without duplicates
      (goto-char (oref (nth 0 (code-review-test--find-file-sections)) start))
      (code-review-move-file-down)
-     (should (= (length (code-review-test--comment-overlays)) 2)))))
+     (should (= (length (code-review-test--inline-comments)) 2)))))
+
+(ert-deftest code-review-test-comment-point-stays-in-hunk ()
+  "Point on an inline comment keeps the hunk focused and comment faces."
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (setq code-review--threads (code-review-test--sample-threads))
+     (code-review--rerender-from-cache)
+     (goto-char (point-min))
+     (re-search-forward "^\\+line2b")
+     (let ((hunk (magit-current-section))
+           (anchor (pos-bol)))
+       (should (code-review--hunk-section-p hunk))
+       (forward-line 1)
+       (should (get-text-property (point) 'code-review-comment-line))
+       (should (eq (magit-current-section) hunk))
+       ;; Same transition Magit makes when point enters the comment:
+       ;; unpaint, then highlight whatever section is current.
+       (let ((inhibit-read-only t))
+         (save-excursion
+           (goto-char (oref hunk start))
+           (magit-section-paint hunk nil)))
+       (setq magit-section-focused-sections nil)
+       (magit-section-update-highlight t)
+       (should (eq (magit-current-section) hunk))
+       (should (memq hunk magit-section-highlighted-sections))
+       (let ((heading-ov
+              (seq-find
+               (lambda (ov)
+                 (and (eq (overlay-get ov 'font-lock-face)
+                          'magit-diff-hunk-heading-highlight)
+                      (<= (overlay-start ov) (oref hunk start))
+                      (> (overlay-end ov) (oref hunk start))))
+               magit-section-highlight-overlays)))
+         (should heading-ov))
+       (goto-char anchor)
+       (should (eq (get-text-property anchor 'font-lock-face)
+                   'magit-diff-added-highlight))
+       (should (eq (get-text-property (line-end-position) 'font-lock-face)
+                   'magit-diff-added-highlight))
+       (re-search-forward "Check line2b")
+       (should (eq (get-text-property (match-beginning 0) 'face)
+                   'code-review-comment-body))
+       (should-not (memq (get-text-property (match-beginning 0) 'font-lock-face)
+                         '(magit-diff-context
+                           magit-diff-context-highlight)))))))
 
 (ert-deftest code-review-test-comment-navigation ()
   (code-review-test--with-washed-buffer
@@ -1074,12 +1239,10 @@ Binary files pic.png and pic.png differ
                       (with-current-buffer buf
                         (should (eq major-mode 'code-review-mode))
                         (should (= (code-review-mr-id code-review--mr) 99))
-                        (should (= (length (code-review-test--comment-overlays)) 1))
-                        (should (string-search "Nice MR change"
-                                               (substring-no-properties
-                                                (overlay-get
-                                                 (car (code-review-test--comment-overlays))
-                                                 'after-string)))))
+                        (should (= (length (code-review-test--inline-comments)) 1))
+                        (should (string-search
+                                 "Nice MR change"
+                                 (cdr (car (code-review-test--inline-comments))))))
                     (when (buffer-live-p buf) (kill-buffer buf))))))))
       (delete-directory dir t))))
 

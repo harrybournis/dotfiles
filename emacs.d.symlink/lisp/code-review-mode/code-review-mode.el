@@ -13,7 +13,7 @@
 ;; - "Seen" markers on files and hunks that stay collapsed on bulk expand
 ;; - Evil keybindings (when `evil' is loaded)
 ;; - Toggleable old/new source file line numbers per diff hunk
-;; - File reordering, file/hunk pinning to top, and pinned-only views
+;; - File reordering and file/hunk pinning, optionally also in another buffer or side frame
 ;; - Per-commit and per-range persistent review state
 
 ;;; Code:
@@ -43,12 +43,23 @@
   :type 'boolean
   :group 'code-review)
 
-(defcustom code-review-pinned-view-style 'overlay
-  "How `code-review-toggle-pinned-only' displays pinned items.
-- `overlay': filter the current buffer in place using Emacs overlays.
-- `buffer': display only pinned items in a companion review buffer."
-  :type '(choice (const :tag "In-buffer overlay filter" overlay)
-                 (const :tag "Separate buffer" buffer))
+(defcustom code-review-pinned-display 'top
+  "Where pinned files and hunks are shown in addition to this buffer.
+Pinned items always stay at the top of the review buffer.
+- `top': no extra view.
+- `buffer': also show them in a companion buffer.
+- `frame': also show them in a child frame on the right of the review
+  window.  On a non-graphical display this uses the companion buffer.
+The value is copied into each new review buffer.  Changing it does not
+rewrite a buffer that already chose another layout."
+  :type '(choice (const :tag "Top of this buffer" top)
+                 (const :tag "Separate buffer" buffer)
+                 (const :tag "Floating window on the right" frame))
+  :group 'code-review)
+
+(defcustom code-review-pinned-frame-width 0.34
+  "Width of the pinned child frame as a fraction of the review window."
+  :type 'float
   :group 'code-review)
 
 (defcustom code-review-replace-magit-diff-dwim t
@@ -114,8 +125,8 @@ Set to nil or an empty string to omit the badge text."
 (defvar-local code-review--raw-diff-cache nil
   "Cached `code-review-diff-parsed' for instantaneous re-renders.")
 
-(defvar-local code-review--pinned-only nil
-  "Non-nil when in-buffer pinned-only overlay filter is active.")
+(defvar-local code-review--pinned-display nil
+  "How this buffer shows pinned items: `top', `buffer', or `frame'.")
 
 (defvar-local code-review--pinned-buffer-p nil
   "Non-nil when this buffer is a separate pinned-only companion buffer.")
@@ -125,6 +136,18 @@ Set to nil or an empty string to omit the badge text."
 
 (defvar-local code-review--pinned-buffer nil
   "Companion pinned-only buffer associated with this review buffer.")
+
+(defvar-local code-review--pinned-frame nil
+  "Child frame showing pinned items for this review buffer.")
+
+(defvar code-review--updating-pinned-view nil
+  "Non-nil while opening or closing the external pinned view.")
+
+(defvar code-review--preserve-buffer nil
+  "Buffer that must not be killed until the commanding function returns.")
+
+(defvar code-review--deferred-pinned-kill nil
+  "Companion buffer to kill once it is safe to leave it.")
 
 (defvar-local code-review--mr nil
   "Normalized `code-review-mr' associated with this buffer, if any.")
@@ -207,6 +230,28 @@ Set to nil or an empty string to omit the badge text."
     (funcall fn section)
     (dolist (child (oref section children))
       (code-review--walk-sections child fn))))
+
+(defun code-review--next-review-section (section)
+  "Return the next file or hunk to visit after SECTION.
+A hunk is followed by the next hunk, including one in a later file.
+A file is followed by the next file.  Return nil after the last item."
+  (when section
+    (let* ((rest (cdr (memq section (code-review--review-sections))))
+           (next-hunk (and (code-review--hunk-section-p section)
+                           (seq-find #'code-review--hunk-section-p rest))))
+      (or next-hunk
+          (seq-find #'code-review--diff-file-section-p rest)))))
+
+(defun code-review--review-sections ()
+  "Return file and hunk sections in buffer order."
+  (let (sections)
+    (when magit-root-section
+      (code-review--walk-sections
+       magit-root-section
+       (lambda (sec)
+         (when (code-review-section-key sec)
+           (push sec sections)))))
+    (nreverse sections)))
 
 (defun code-review--find-section-by-key (key)
   "Find and return the section in current buffer matching KEY, or nil."
@@ -303,47 +348,9 @@ Returns nil if TEXT is nil or empty."
              (overlay-put ov 'after-string badge)
              (overlay-put ov 'priority 60))))))))
 
-(defun code-review--clear-pin-filter-overlays ()
-  "Remove all in-buffer pinned-only filter overlays."
-  (remove-overlays nil nil 'code-review-pin-filter t)
-  (remove-from-invisibility-spec 'code-review-pin-filter))
-
-(defun code-review--make-pin-filter-overlay (beg end)
-  "Create an invisibility filter overlay covering BEG..END."
-  (when (< beg end)
-    (let ((ov (make-overlay beg end)))
-      (overlay-put ov 'code-review-pin-filter t)
-      (overlay-put ov 'invisible 'code-review-pin-filter)
-      (overlay-put ov 'cursor-intangible t)
-      ov)))
-
-(defun code-review--apply-pin-filter-overlays ()
-  "Hide non-pinned files and hunks using `code-review-pin-filter' overlays."
-  (code-review--clear-pin-filter-overlays)
-  (when (and code-review--pinned-only magit-root-section code-review--state)
-    (add-to-invisibility-spec 'code-review-pin-filter)
-    ;; Hide diffstat and comment sections when focused on pinned items.
-    (code-review--walk-sections
-     magit-root-section
-     (lambda (sec)
-       (when (memq (oref sec type) '(diffstat mr-comments outdated-comments))
-         (code-review--make-pin-filter-overlay (oref sec start) (oref sec end)))))
-    (dolist (file-sec (code-review--diff-file-sections))
-      (cond
-       ((code-review--section-pinned-p file-sec)
-        ;; Directly pinned file: keep entire file visible.
-        nil)
-       ((code-review--file-has-pinned-hunk-p file-sec)
-        ;; File has pinned hunk(s): keep file heading & pinned hunks visible,
-        ;; hide unpinned hunks.
-        (dolist (child (oref file-sec children))
-          (unless (code-review--section-pinned-p child)
-            (code-review--make-pin-filter-overlay
-             (oref child start) (oref child end)))))
-       (t
-        ;; Completely unpinned file: hide entire file section.
-        (code-review--make-pin-filter-overlay
-         (oref file-sec start) (oref file-sec end)))))))
+(defun code-review--pin-filter ()
+  "Return `only' in the companion buffer, otherwise nil."
+  (and code-review--pinned-buffer-p 'only))
 
 ;;; Header Line & Cached Re-render
 
@@ -360,10 +367,9 @@ Returns nil if TEXT is nil or empty."
                 (t
                  (format "Code Review: %s"
                          (or magit-buffer-diff-range code-review--target)))))
-         (suffix (cond
-                  (code-review--pinned-buffer-p " [Pinned Buffer]")
-                  (code-review--pinned-only " [Pinned Only]")
-                  (t ""))))
+         (suffix (if code-review--pinned-buffer-p
+                     " [Pinned Buffer]"
+                   "")))
     (magit-set-header-line-format (concat base suffix))))
 
 (defun code-review--rerender-from-cache (&optional focus-key)
@@ -377,13 +383,25 @@ Returns nil if TEXT is nil or empty."
       (goto-char (oref sec start)))))
 
 (defun code-review--sync-companion-buffer ()
-  "Refresh companion pinned or source buffer from cache if live."
-  (let ((other (if code-review--pinned-buffer-p
-                   code-review--source-buffer
-                 code-review--pinned-buffer)))
-    (when (buffer-live-p other)
-      (with-current-buffer other
-        (code-review--rerender-from-cache)))))
+  "Refresh companion pinned or source buffer from cache if live.
+A companion killed by that refresh is disposed of after this function
+returns to it, so the kill does not run inside `save-current-buffer'."
+  (let* ((code-review--preserve-buffer (current-buffer))
+         (other (if code-review--pinned-buffer-p
+                    code-review--source-buffer
+                  code-review--pinned-buffer)))
+    (unwind-protect
+        (when (buffer-live-p other)
+          (with-current-buffer other
+            (code-review--rerender-from-cache)))
+      (when code-review--deferred-pinned-kill
+        (let ((buf code-review--deferred-pinned-kill))
+          (setq code-review--deferred-pinned-kill nil)
+          (when (and (buffer-live-p other)
+                     (not (eq buf (current-buffer))))
+            (pop-to-buffer other))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
 
 ;;; Persistence Helpers
 
@@ -419,12 +437,10 @@ Returns nil if TEXT is nil or empty."
                       (buffer-local-value 'code-review--review-key
                                           code-review--source-buffer))
                code-review--review-key)))
-    (setq code-review--state fresh
-          code-review--pinned-only nil)
+    (setq code-review--state fresh)
     (when (buffer-live-p code-review--source-buffer)
       (with-current-buffer code-review--source-buffer
-        (setq code-review--state fresh
-              code-review--pinned-only nil)))
+        (setq code-review--state fresh)))
     (when (buffer-live-p code-review--pinned-buffer)
       (with-current-buffer code-review--pinned-buffer
         (setq code-review--state fresh)))
@@ -447,7 +463,8 @@ Returns nil if TEXT is nil or empty."
 (defun code-review-toggle-seen ()
   "Toggle the \"seen\" state of the file or hunk section(s) at point.
 Marking a section as seen collapses it and prevents bulk-expand commands
-from expanding it until explicitly opened or unmarked."
+from expanding it until explicitly opened or unmarked.  After marking,
+move to the next hunk, or to the next file when a file was marked."
   (interactive)
   (unless code-review--state
     (setq code-review--state (code-review-state--create)))
@@ -455,7 +472,10 @@ from expanding it until explicitly opened or unmarked."
     (unless sections
       (user-error "No file or hunk section at point"))
     (let* ((all-seen (seq-every-p #'code-review--section-seen-p sections))
-           (mark-seen (not all-seen)))
+           (mark-seen (not all-seen))
+           (last (car (seq-sort (lambda (a b) (> (oref a end) (oref b end)))
+                                sections)))
+           (next (and mark-seen (code-review--next-review-section last))))
       (dolist (sec sections)
         (let ((key (code-review-section-key sec)))
           (if mark-seen
@@ -471,6 +491,8 @@ from expanding it until explicitly opened or unmarked."
             (magit-section-show sec))))
       (when (use-region-p)
         (deactivate-mark))
+      (when mark-seen
+        (magit-section-goto (or next last)))
       (code-review--persist-state)
       (code-review--sync-companion-buffer))))
 
@@ -640,7 +662,7 @@ Returns nil if swap would go out of bounds."
 
 (defun code-review-toggle-pin ()
   "Toggle pinned status of the file or hunk section(s) at point.
-Pinned items move to the first place in the list."
+Where pinned items appear depends on `code-review-pinned-display'."
   (interactive)
   (unless code-review--state
     (setq code-review--state (code-review-state--create)))
@@ -659,16 +681,13 @@ Pinned items move to the first place in the list."
             (push key (code-review-state-pinned code-review--state)))))
       (when (use-region-p)
         (deactivate-mark))
-      ;; If overlay filter was active and nothing remains pinned, exit filter cleanly.
-      (when (and code-review--pinned-only
-                 (null (code-review-state-pinned code-review--state)))
-        (setq code-review--pinned-only nil))
       (code-review--persist-state)
       (code-review--rerender-from-cache focus-key)
       (code-review--sync-companion-buffer))))
 
-(defun code-review--open-pinned-buffer ()
-  "Open or refresh the separate companion buffer showing only pinned items."
+(defun code-review--ensure-pinned-buffer ()
+  "Create or refresh the companion buffer that shows only pinned items.
+Leave the current buffer selected."
   (let* ((source-buf (current-buffer))
          (buf-name (format "*code-review-pinned: %s*"
                            (or code-review--target (buffer-name))))
@@ -698,6 +717,7 @@ Pinned items move to the first place in the list."
             code-review--raw-diff-cache cache
             code-review--mr mr
             code-review--threads threads
+            code-review--pinned-display 'top
             code-review--pinned-buffer-p t
             code-review--source-buffer source-buf
             code-review--show-line-numbers show-ln
@@ -710,41 +730,218 @@ Pinned items move to the first place in the list."
             magit-buffer-diff-files diff-files)
       (let ((code-review--reuse-cache t))
         (magit-refresh-buffer)))
-    (pop-to-buffer pinned-buf)
     pinned-buf))
 
-(defun code-review-toggle-pinned-only ()
-  "Toggle viewing only pinned files and hunks.
-Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
-  (interactive)
+(defun code-review--undisplay-buffer (buf)
+  "Stop showing BUF in regular windows without killing it.
+Windows on this buffer's pinned child frame are left alone."
+  (when (buffer-live-p buf)
+    (dolist (win (get-buffer-window-list buf nil t))
+      (unless (eq (window-frame win) code-review--pinned-frame)
+        (cond
+         ((window-parent win)
+          (delete-window win))
+         ((buffer-live-p (current-buffer))
+          (set-window-buffer win (current-buffer))))))))
+
+(defun code-review--kill-companion-buffer (buf)
+  "Kill companion buffer BUF, deferring when BUF must stay alive for now."
+  (when (buffer-live-p buf)
+    (if (eq buf code-review--preserve-buffer)
+        (setq code-review--deferred-pinned-kill buf)
+      (kill-buffer buf))))
+
+(defun code-review--delete-pinned-frame ()
+  "Delete this buffer's pinned child frame if it exists."
+  (when (frame-live-p code-review--pinned-frame)
+    (let ((frame code-review--pinned-frame))
+      (setq code-review--pinned-frame nil)
+      (when (and (eq (selected-frame) frame)
+                 (frame-live-p (frame-parent frame)))
+        (select-frame (frame-parent frame)))
+      (delete-frame frame))))
+
+(defun code-review--close-pinned-view ()
+  "Delete the pinned child frame and kill the companion buffer."
+  (let ((buf code-review--pinned-buffer)
+        (source (current-buffer)))
+    (setq code-review--pinned-buffer nil)
+    (code-review--delete-pinned-frame)
+    (when (buffer-live-p buf)
+      (dolist (win (get-buffer-window-list buf nil t))
+        (cond
+         ((window-parent win)
+          (delete-window win))
+         ((buffer-live-p source)
+          (set-window-buffer win source))))
+      (code-review--kill-companion-buffer buf))))
+
+(defun code-review--pinned-frame-geometry (window)
+  "Return (X Y WIDTH HEIGHT) in pixels for a frame on the right of WINDOW."
+  (let* ((edges (window-pixel-edges window))
+         (top (nth 1 edges))
+         (right (nth 2 edges))
+         (bottom (nth 3 edges))
+         (win-w (max 1 (- right (nth 0 edges))))
+         (win-h (max 1 (- bottom top)))
+         (fraction (if (and (numberp code-review-pinned-frame-width)
+                            (> code-review-pinned-frame-width 0)
+                            (< code-review-pinned-frame-width 1))
+                       code-review-pinned-frame-width
+                     0.34))
+         (width (max 1 (min win-w (round (* fraction win-w))))))
+    (list (- right width) top width win-h)))
+
+(defun code-review--show-pinned-frame (buf)
+  "Show BUF in a child frame docked on the right of the current window.
+Does not select the frame."
+  (let ((window (get-buffer-window (current-buffer) t))
+        (source (current-buffer)))
+    (when (and window (buffer-live-p buf) (display-graphic-p))
+      (let ((orig-frame (selected-frame))
+            (orig-window (selected-window))
+            (parent (window-frame window)))
+        (unless (frame-live-p code-review--pinned-frame)
+          (let* ((after-make-frame-functions nil)
+                 (frame (make-frame
+                         `((name . "code-review-pinned")
+                           (minibuffer . nil)
+                           (visibility . nil)
+                           (undecorated . t)
+                           (internal-border-width . 1)
+                           (child-frame-border-width . 1)
+                           (border-width . 0)
+                           (left-fringe . 0)
+                           (right-fringe . 0)
+                           (vertical-scroll-bars . nil)
+                           (horizontal-scroll-bars . nil)
+                           (menu-bar-lines . 0)
+                           (tool-bar-lines . 0)
+                           (tab-bar-lines . 0)
+                           (unsplittable . t)
+                           (no-other-frame . t)
+                           (no-focus-on-map . t)
+                           (desktop-dont-save . t)
+                           (z-group . above)
+                           (parent-frame . ,parent)))))
+            (with-current-buffer source
+              (setq code-review--pinned-frame frame)))
+          (when (and (frame-live-p orig-frame)
+                     (not (eq (selected-frame) orig-frame)))
+            (select-frame orig-frame))
+          (when (window-live-p orig-window)
+            (select-window orig-window)))
+        (with-current-buffer source
+          (when (frame-live-p code-review--pinned-frame)
+            (set-frame-parameter code-review--pinned-frame 'parent-frame parent)
+            (set-window-buffer (frame-root-window code-review--pinned-frame) buf)
+            (let ((geom (code-review--pinned-frame-geometry window)))
+              (set-frame-position code-review--pinned-frame
+                                  (nth 0 geom) (nth 1 geom))
+              (set-frame-size code-review--pinned-frame
+                              (nth 2 geom) (nth 3 geom) t))
+            (make-frame-visible code-review--pinned-frame)))
+        (when (and (frame-live-p orig-frame)
+                   (not (eq (selected-frame) orig-frame)))
+          (select-frame orig-frame))
+        (when (window-live-p orig-window)
+          (select-window orig-window))))))
+
+(defun code-review--reposition-pinned-frame ()
+  "Move this buffer's pinned child frame, or hide it when the buffer is buried."
+  (when (frame-live-p code-review--pinned-frame)
+    (let ((window (get-buffer-window (current-buffer) t))
+          (frame code-review--pinned-frame))
+      (if (not window)
+          (when (frame-visible-p frame)
+            (make-frame-invisible frame))
+        (set-frame-parameter frame 'parent-frame (window-frame window))
+        (let ((geom (code-review--pinned-frame-geometry window)))
+          (set-frame-position frame (nth 0 geom) (nth 1 geom))
+          (set-frame-size frame (nth 2 geom) (nth 3 geom) t))
+        (unless (eq (frame-visible-p frame) t)
+          (make-frame-visible frame))))))
+
+(defun code-review--reposition-pinned-frames (&rest _)
+  "Reposition live pinned child frames after a window change."
+  (unless code-review--updating-pinned-view
+    (let ((code-review--updating-pinned-view t))
+      (dolist (buf (buffer-list))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when (frame-live-p code-review--pinned-frame)
+              (code-review--reposition-pinned-frame))))))))
+
+(defun code-review--update-pinned-view ()
+  "Open, refresh, or close the external pinned view for this buffer."
+  (unless (or code-review--pinned-buffer-p
+              code-review--updating-pinned-view)
+    (let ((code-review--updating-pinned-view t))
+      (if (not (and (memq code-review--pinned-display '(buffer frame))
+                    code-review--state
+                    (code-review-state-pinned code-review--state)))
+          (code-review--close-pinned-view)
+        (let ((buf (code-review--ensure-pinned-buffer))
+              (window (get-buffer-window (current-buffer) t)))
+          (if (and (eq code-review--pinned-display 'frame)
+                   (display-graphic-p)
+                   window)
+              (progn
+                (code-review--undisplay-buffer buf)
+                (code-review--show-pinned-frame buf))
+            (code-review--delete-pinned-frame)
+            (unless (get-buffer-window buf t)
+              (display-buffer buf))))))))
+
+(defun code-review--pinned-on-window-change ()
+  "Create the pinned child frame once this buffer is displayed."
+  (when (and (not code-review--updating-pinned-view)
+             (not code-review--pinned-buffer-p)
+             (eq code-review--pinned-display 'frame)
+             (not (frame-live-p code-review--pinned-frame))
+             (display-graphic-p)
+             (get-buffer-window (current-buffer) t)
+             code-review--state
+             (code-review-state-pinned code-review--state))
+    (code-review--update-pinned-view)))
+
+(defun code-review--on-kill-buffer ()
+  "Persist review state and close an extra pinned view."
+  (code-review--persist-state)
+  (unless code-review--pinned-buffer-p
+    (code-review--close-pinned-view)))
+
+(defun code-review-set-pinned-display (display)
+  "Set the extra view for pinned files and hunks.
+DISPLAY is `top', `buffer', or `frame'.  Pinned items stay at the top
+of this buffer in every case.  `top' shows no extra view.  `buffer'
+also shows them in a companion buffer.  `frame' also shows them in a
+child frame on the right of this window, or in the companion buffer
+when the display is not graphical.
+When called from the companion buffer, set the source buffer's display."
+  (interactive
+   (list (intern (completing-read "Pinned display: "
+                                  '("top" "buffer" "frame")
+                                  nil t))))
+  (when code-review--pinned-buffer-p
+    (unless (buffer-live-p code-review--source-buffer)
+      (user-error "Source review buffer is gone"))
+    (pop-to-buffer code-review--source-buffer))
+  (unless (memq display '(top buffer frame))
+    (user-error "Unknown pinned display: %s" display))
   (unless code-review--state
     (setq code-review--state (code-review-state--create)))
-  (cond
-   (code-review--pinned-buffer-p
-    (let ((src code-review--source-buffer))
-      (if (buffer-live-p src)
-          (pop-to-buffer src)
-        (kill-buffer (current-buffer)))))
-   ((eq code-review-pinned-view-style 'buffer)
-    (unless (code-review-state-pinned code-review--state)
-      (user-error "No pinned files or hunks"))
-    (code-review--open-pinned-buffer))
-   (t
-    ;; In-buffer overlay filter
-    (if code-review--pinned-only
-        (progn
-          (setq code-review--pinned-only nil)
-          (code-review--clear-pin-filter-overlays)
-          (code-review--update-header-line))
-      (unless (code-review-state-pinned code-review--state)
-        (user-error "No pinned files or hunks"))
-      (setq code-review--pinned-only t)
-      (code-review--apply-pin-filter-overlays)
-      (code-review--update-header-line)
-      ;; Move point to the first pinned section so cursor isn't on hidden text.
-      (when-let* ((first-key (car (code-review-state-pinned code-review--state)))
-                  (sec (code-review--find-section-by-key first-key)))
-        (goto-char (oref sec start)))))))
+  (setq code-review--pinned-display display)
+  (let ((select (eq display 'buffer)))
+    (code-review--rerender-from-cache)
+    (when (and select (buffer-live-p code-review--pinned-buffer))
+      (pop-to-buffer code-review--pinned-buffer))))
+
+(define-obsolete-function-alias 'code-review-toggle-pinned-only
+  #'code-review-set-pinned-display "0.1.0")
+
+(add-hook 'window-size-change-functions #'code-review--reposition-pinned-frames)
+(add-hook 'window-configuration-change-hook #'code-review--reposition-pinned-frames)
 
 ;;; Protected Bulk-Expand Wrappers
 
@@ -895,7 +1092,7 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
   :parent magit-diff-mode-map
   "s" #'code-review-toggle-seen
   "p" #'code-review-toggle-pin
-  "P" #'code-review-toggle-pinned-only
+  "P" #'code-review-set-pinned-display
   "#" #'code-review-toggle-line-numbers
   "K" #'code-review-move-file-up
   "J" #'code-review-move-file-down
@@ -929,7 +1126,14 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
   (setq code-review--show-line-numbers code-review-show-line-numbers
         code-review--show-comments code-review-show-comments
         code-review--show-resolved-comments code-review-show-resolved-comments)
-  (add-hook 'kill-buffer-hook #'code-review--persist-state nil t))
+  (unless (memq code-review--pinned-display '(top buffer frame))
+    (setq code-review--pinned-display
+          (if (memq code-review-pinned-display '(top buffer frame))
+              code-review-pinned-display
+            'top)))
+  (add-hook 'kill-buffer-hook #'code-review--on-kill-buffer nil t)
+  (add-hook 'window-configuration-change-hook
+            #'code-review--pinned-on-window-change nil t))
 
 (put 'code-review-mode 'magit-diff-default-arguments
      '("--stat" "--no-ext-diff"))
@@ -954,7 +1158,7 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
                    code-review--raw-diff-cache
                    (code-review-state-pinned state)
                    (code-review-state-file-order state)
-                   code-review--pinned-buffer-p)))
+                   (code-review--pin-filter))))
     (if (string-empty-p (string-trim ordered))
         (insert (propertize (if code-review--pinned-buffer-p
                                 "No pinned files or hunks.\n"
@@ -1017,9 +1221,8 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
      code-review--matched-comments
      code-review--show-comments
      code-review--show-resolved-comments)
-    (if code-review--pinned-only
-        (code-review--apply-pin-filter-overlays)
-      (code-review--clear-pin-filter-overlays))))
+    (setq code-review--comment-wrap-width (code-review-comments--wrap-columns))
+    (code-review--update-pinned-view)))
 
 (defun code-review--setup-buffer (kind target args files &optional locked mr)
   "Create or refresh a `code-review-mode' buffer for KIND and TARGET."
@@ -1034,7 +1237,7 @@ Uses `code-review-pinned-view-style' (`overlay' or `buffer')."
       (code-review--mr mr)
       (code-review--threads nil)
       (code-review--matched-comments nil)
-      (code-review--pinned-only nil)
+      (code-review--pinned-display code-review-pinned-display)
       (magit-buffer-revision rev)
       (magit-buffer-diff-range range)
       (magit-buffer-diff-typearg nil)
@@ -1241,7 +1444,7 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
     (evil-define-key* '(normal motion visual) code-review-mode-map
       "s"  #'code-review-toggle-seen
       "p"  #'code-review-toggle-pin
-      "P"  #'code-review-toggle-pinned-only
+      "P"  #'code-review-set-pinned-display
       "#"  #'code-review-toggle-line-numbers
       "K"  #'code-review-move-file-up
       "J"  #'code-review-move-file-down

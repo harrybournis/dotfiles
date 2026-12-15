@@ -190,10 +190,17 @@ Matches `magit-diff-wash-diff' path extraction."
   "Return 0-based index of ITEM in LIST using `equal', or nil."
   (cl-position item list :test #'equal))
 
-(defun code-review-diff--order-hunks (hunks pinned &optional pinned-only)
-  "Order HUNKS with pinned hunks first.
-If PINNED-ONLY is non-nil, keep only pinned hunks."
-  (let ((pinned-hunks nil)
+(defun code-review-diff--normalize-pin-filter (filter)
+  "Return `only' or nil for FILTER.
+t is accepted as `only'."
+  (and (memq filter '(t only)) 'only))
+
+(defun code-review-diff--order-hunks (hunks pinned &optional filter)
+  "Order HUNKS according to FILTER and PINNED.
+FILTER nil puts pinned hunks first.  `only' keeps pinned hunks.
+t is accepted as `only'."
+  (let ((filter (code-review-diff--normalize-pin-filter filter))
+        (pinned-hunks nil)
         (other-hunks nil))
     (dolist (entry hunks)
       (if (member (car entry) pinned)
@@ -205,17 +212,18 @@ If PINNED-ONLY is non-nil, keep only pinned hunks."
                   (< (code-review-diff--index-of (car a) pinned)
                      (code-review-diff--index-of (car b) pinned)))))
     (setq other-hunks (nreverse other-hunks))
-    (if pinned-only
+    (if (eq filter 'only)
         pinned-hunks
       (append pinned-hunks other-hunks))))
 
-(defun code-review-diff-order-blocks (parsed pinned file-order &optional pinned-only)
+(defun code-review-diff-order-blocks (parsed pinned file-order &optional pin-filter)
   "Return reordered raw diff string from PARSED according to PINNED and FILE-ORDER.
-Pinned files come first (in PINNED order), followed by files containing
-pinned hunks, followed by remaining files ordered by FILE-ORDER (and
-then original git order).  Within any file, pinned hunks move to the top.
-If PINNED-ONLY is non-nil, include only pinned files and pinned hunks."
-  (let* ((blocks (code-review-diff-parsed-files parsed))
+PIN-FILTER nil puts pinned files first (in PINNED order), then files
+containing pinned hunks, then remaining files ordered by FILE-ORDER and
+original git order.  Within a file, pinned hunks move to the top.
+PIN-FILTER `only' (or t) includes only pinned files and pinned hunks."
+  (let* ((filter (code-review-diff--normalize-pin-filter pin-filter))
+         (blocks (code-review-diff-parsed-files parsed))
          (pinned-file-paths
           (delq nil (mapcar (lambda (k) (and (eq (car-safe k) 'file) (cdr k)))
                             pinned)))
@@ -243,8 +251,8 @@ If PINNED-ONLY is non-nil, include only pinned files and pinned hunks."
         (when (and (gethash p by-path) (not (gethash p seen-paths)))
           (puthash p t seen-paths)
           (push p ordered-paths)))
-      ;; 3. Remaining files (unless pinned-only)
-      (unless pinned-only
+      ;; 3. Remaining files (unless showing pinned items only)
+      (unless (eq filter 'only)
         (dolist (p file-order)
           (when (and (gethash p by-path) (not (gethash p seen-paths)))
             (puthash p t seen-paths)
@@ -256,17 +264,17 @@ If PINNED-ONLY is non-nil, include only pinned files and pinned hunks."
               (push p ordered-paths)))))
       (setq ordered-paths (nreverse ordered-paths))
       (with-temp-buffer
-        (unless pinned-only
+        (unless (eq filter 'only)
           (insert (code-review-diff-parsed-preamble parsed)))
         (dolist (p ordered-paths)
           (let* ((blk (gethash p by-path))
+                 (original (code-review-diff-file-block-hunks blk))
                  (file-directly-pinned (member p pinned-file-paths))
-                 (only-pinned-hunks (and pinned-only (not file-directly-pinned)))
-                 (hunks (code-review-diff--order-hunks
-                         (code-review-diff-file-block-hunks blk)
-                         pinned
-                         only-pinned-hunks)))
-            (when (or (not only-pinned-hunks) hunks)
+                 (hunk-filter (and (eq filter 'only)
+                                   (not file-directly-pinned)
+                                   'only))
+                 (hunks (code-review-diff--order-hunks original pinned hunk-filter)))
+            (when (or (not (eq hunk-filter 'only)) hunks)
               (insert (code-review-diff-file-block-header blk))
               (dolist (h hunks)
                 (insert (cdr h))))))
@@ -323,20 +331,22 @@ Calls (FN FILE-PATH OLD-LINE NEW-LINE LINE-TYPE BOL EOL) where:
             (when (and content end (< content end))
               (goto-char content)
               (while (< (point) end)
-                (let* ((bol (point))
-                       (eol (pos-eol))
-                       (ch (char-after bol)))
-                  (pcase ch
-                    (?+ (funcall fn file-path nil new-line 'add bol eol)
-                        (setq new-line (1+ new-line)))
-                    (?- (funcall fn file-path old-line nil 'del bol eol)
-                        (setq old-line (1+ old-line)))
-                    (?\s (funcall fn file-path old-line new-line 'context bol eol)
-                         (setq old-line (1+ old-line)
-                               new-line (1+ new-line)))
-                    (?\\ (funcall fn file-path nil nil 'no-newline bol eol))
-                    (_ nil)))
-                (forward-line 1)))))))))
+                (if (get-text-property (point) 'code-review-comment-line)
+                    (forward-line 1)
+                  (let* ((bol (point))
+                         (eol (pos-eol))
+                         (ch (char-after bol)))
+                    (pcase ch
+                      (?+ (funcall fn file-path nil new-line 'add bol eol)
+                          (setq new-line (1+ new-line)))
+                      (?- (funcall fn file-path old-line nil 'del bol eol)
+                          (setq old-line (1+ old-line)))
+                      (?\s (funcall fn file-path old-line new-line 'context bol eol)
+                           (setq old-line (1+ old-line)
+                                 new-line (1+ new-line)))
+                      (?\\ (funcall fn file-path nil nil 'no-newline bol eol))
+                      (_ nil))
+                    (forward-line 1)))))))))))
 
 (defun code-review-diff-apply-line-numbers ()
   "Render old/new source line-number overlays on all diff hunks in buffer."
