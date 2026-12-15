@@ -770,6 +770,15 @@ the buffer uses its fontification.
 SPEC is the plist stored in `code-review-comment--spec'."
   (code-review-comment--display (code-review-comment--create-buffer spec)))
 
+(defun code-review-comment--close (buf)
+  "Kill composer BUF and delete the window that was showing it.
+`kill-buffer' alone leaves the split created by `display-buffer'."
+  (when (buffer-live-p buf)
+    (let ((win (get-buffer-window buf t)))
+      (if (window-live-p win)
+          (quit-window t win)
+        (kill-buffer buf)))))
+
 (defun code-review-comment--compose-spec (action &rest extra)
   "Return a composer plist for ACTION in the current review buffer.
 EXTRA is appended and may override :header, :thread, and :position."
@@ -804,8 +813,7 @@ EXTRA is appended and may override :header, :thread, and :position."
                  (setq code-review-comment--submitting nil)))
              (if err
                  (message "Comment failed: %s" err)
-               (when (buffer-live-p buf)
-                 (kill-buffer buf))
+               (code-review-comment--close buf)
                (when (buffer-live-p source)
                  (with-current-buffer source
                    (code-review-fetch-comments)))
@@ -839,7 +847,7 @@ EXTRA is appended and may override :header, :thread, and :position."
   (interactive)
   (unless (derived-mode-p 'code-review-comment-mode)
     (user-error "Not in a review comment buffer"))
-  (kill-buffer (current-buffer))
+  (code-review-comment--close (current-buffer))
   (message "Comment canceled"))
 
 ;;; Interactive Commands

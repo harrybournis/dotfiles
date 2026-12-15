@@ -1421,7 +1421,16 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
               (insert "will not be sent")
               (code-review-comment-cancel))
             (should-not (buffer-live-p buf))
-            (should (null calls))))
+            (should (null calls)))
+          (let ((buf (code-review-comment--create-buffer spec))
+                (before (length (window-list))))
+            (code-review-comment--display buf)
+            (with-current-buffer buf
+              (insert body))
+            (select-window (get-buffer-window buf))
+            (code-review-comment-submit)
+            (should-not (buffer-live-p buf))
+            (should (= (length (window-list)) before))))
       (code-review-test--kill-comment-buffers))))
 
 (ert-deftest code-review-test-comment-commands-use-diff-line ()
