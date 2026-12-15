@@ -1072,6 +1072,51 @@ Binary files pic.png and pic.png differ
       (dolist (line (split-string text "\n" t))
         (should (<= (string-width line) 24))))))
 
+(ert-deftest code-review-test-reply-indented-in-thread ()
+  "Replies are indented inside the inline thread and the section body."
+  (let* ((thread (code-review-thread--create
+                  :id "t-indent" :kind 'inline :resolved-p nil
+                  :notes (list
+                          (code-review-note--create
+                           :id 1 :author "bob" :body "root body"
+                           :created-at "2026-12-01T10:00:00Z")
+                          (code-review-note--create
+                           :id 2 :author "alice" :body "reply body\nmore"
+                           :created-at "2026-12-01T10:01:00Z"))))
+         (lines (split-string
+                 (substring-no-properties
+                  (code-review-comments--format-thread-overlay thread 'expanded))
+                 "\n" t)))
+    (should (string-prefix-p "  ┌─ @bob"
+                             (seq-find (lambda (line) (string-search "@bob" line)) lines)))
+    (should (string-prefix-p "  │ root body"
+                             (seq-find (lambda (line) (string-search "root body" line)) lines)))
+    (should (string-prefix-p "  │   ├─ @alice"
+                             (seq-find (lambda (line) (string-search "@alice" line)) lines)))
+    (should (string-prefix-p "  │   │ reply body"
+                             (seq-find (lambda (line) (string-search "reply body" line)) lines)))
+    (should (string-prefix-p "  │   │ more"
+                             (seq-find (lambda (line) (string-search "more" line)) lines))))
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (setq code-review--threads
+           (list (code-review-thread--create
+                  :id "t-gen" :kind 'general
+                  :notes (list
+                          (code-review-note--create
+                           :id 1 :author "dave" :body "Root note"
+                           :created-at "2026-12-01T10:00:00Z")
+                          (code-review-note--create
+                           :id 2 :author "alice" :body "Reply note"
+                           :created-at "2026-12-01T10:01:00Z")))))
+     (code-review--rerender-from-cache)
+     (goto-char (point-min))
+     (re-search-forward "^  @dave")
+     (re-search-forward "^    Root note")
+     (re-search-forward "^    @alice")
+     (re-search-forward "^      Reply note"))))
+
 (ert-deftest code-review-test-inline-comments-and-sections ()
   (code-review-test--with-washed-buffer
    code-review-test--sample-diff

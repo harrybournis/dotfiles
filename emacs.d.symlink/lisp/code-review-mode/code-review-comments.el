@@ -239,14 +239,16 @@ Lines are wrapped so the comment fits in the window."
                              reply-str)
                      'face 'code-review-comment-resolved))))
      (t
-      (let ((border (propertize "  │ " 'face 'code-review-comment-border))
-            (parts nil)
+      (let ((parts nil)
             (idx 0))
         (dolist (note notes)
-          (let* ((prefix (if (= idx 0) "  ┌─ " "  ├─ "))
+          (let* ((reply-p (> idx 0))
+                 (prefix (if reply-p "  │   ├─ " "  ┌─ "))
+                 (border (propertize (if reply-p "  │   │ " "  │ ")
+                                     'face 'code-review-comment-border))
                  (date (code-review-comments--short-date
                         (code-review-note-created-at note)))
-                 (res-tag (if (and (= idx 0) resolved)
+                 (res-tag (if (and (not reply-p) resolved)
                               (propertize " [resolved]" 'face 'code-review-comment-resolved)
                             ""))
                  (header (concat
@@ -459,21 +461,28 @@ extends to the window edge."
                       4))))))
     (magit-insert-section (comment-thread thread resolved)
       (magit-insert-heading heading)
-      (dolist (note notes)
-        (let ((date (code-review-comments--short-date
-                     (code-review-note-created-at note))))
-          (insert "  "
-                  (propertize (concat "@" (code-review-note-author note))
-                              'face 'code-review-comment-author)
-                  (if (string-empty-p date)
-                      ""
-                    (propertize (concat " " date) 'face 'code-review-comment-meta))
-                  "\n")
-          (dolist (line (split-string (string-trim-right (code-review-note-body note)) "\n"))
-            (dolist (piece (code-review-comments--break-line
-                            line
-                            (max 8 (- (code-review-comments--wrap-columns) 5))))
-              (insert "    " piece "\n")))))
+      (let ((idx 0))
+        (dolist (note notes)
+          (let* ((reply-p (> idx 0))
+                 (head-pad (if reply-p "    " "  "))
+                 (body-pad (if reply-p "      " "    "))
+                 (date (code-review-comments--short-date
+                        (code-review-note-created-at note))))
+            (insert head-pad
+                    (propertize (concat "@" (code-review-note-author note))
+                                'face 'code-review-comment-author)
+                    (if (string-empty-p date)
+                        ""
+                      (propertize (concat " " date) 'face 'code-review-comment-meta))
+                    "\n")
+            (dolist (line (split-string (string-trim-right (code-review-note-body note)) "\n"))
+              (dolist (piece (code-review-comments--break-line
+                              line
+                              (max 8 (- (code-review-comments--wrap-columns)
+                                        (string-width body-pad)
+                                        1))))
+                (insert body-pad piece "\n"))))
+          (setq idx (1+ idx))))
       (insert "\n"))))
 
 (defun code-review-comments-insert-general-section (threads)
