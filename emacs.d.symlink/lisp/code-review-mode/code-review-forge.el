@@ -4,7 +4,8 @@
 
 ;; Provider-agnostic data models, async subprocess runner, multi-page JSON
 ;; parser, and generic forge interface for fetching MR/PR metadata and
-;; code review discussion threads.
+;; code review discussion threads, and for posting replies, inline
+;; comments, general notes, and thread resolution.
 
 ;;; Code:
 
@@ -108,6 +109,7 @@ to the process stdin."
              :stderr err-buf
              :command (cons program args)
              :connection-type 'pipe
+             :coding 'utf-8-unix
              :noquery t
              :sentinel
              (lambda (p _event)
@@ -193,6 +195,41 @@ Signals a `user-error' if PROGRAM is missing or exits non-zero."
 
 (cl-defgeneric code-review-forge-fetch-discussions (provider mr-id callback &optional directory)
   "Asynchronously fetch threads for MR-ID and call (CALLBACK THREADS ERR).")
+
+(cl-defgeneric code-review-forge-post-reply (provider mr-id discussion-id body callback &optional directory)
+  "Post BODY as a reply on DISCUSSION-ID of MR-ID.
+Call (CALLBACK RESULT ERR)."
+  (ignore mr-id discussion-id body callback directory)
+  (user-error "Forge provider `%s' does not support posting comments" provider))
+
+(cl-defgeneric code-review-forge-post-inline-comment (provider mr-id position body callback &optional directory)
+  "Post BODY as a new inline comment on MR-ID at POSITION.
+POSITION is a plist with :base-sha, :start-sha, :head-sha, :old-path,
+:new-path, and optional :old-line and :new-line.  Call (CALLBACK RESULT ERR)."
+  (ignore mr-id position body callback directory)
+  (user-error "Forge provider `%s' does not support posting comments" provider))
+
+(cl-defgeneric code-review-forge-post-general-note (provider mr-id body callback &optional directory)
+  "Post BODY as a general note on MR-ID.  Call (CALLBACK RESULT ERR)."
+  (ignore mr-id body callback directory)
+  (user-error "Forge provider `%s' does not support posting comments" provider))
+
+(cl-defgeneric code-review-forge-set-resolved (provider mr-id discussion-id resolved-p callback &optional directory)
+  "Set DISCUSSION-ID on MR-ID resolved when RESOLVED-P is non-nil.
+Call (CALLBACK RESULT ERR)."
+  (ignore mr-id discussion-id resolved-p callback directory)
+  (user-error "Forge provider `%s' does not support resolving threads" provider))
+
+(cl-defgeneric code-review-forge-edit-note (provider mr-id discussion-id note-id body callback &optional directory)
+  "Replace NOTE-ID in DISCUSSION-ID on MR-ID with BODY.
+Call (CALLBACK RESULT ERR)."
+  (ignore mr-id discussion-id note-id body callback directory)
+  (user-error "Forge provider `%s' does not support editing comments" provider))
+
+(cl-defgeneric code-review-forge-delete-note (provider mr-id discussion-id note-id callback &optional directory)
+  "Delete NOTE-ID from DISCUSSION-ID on MR-ID.  Call (CALLBACK RESULT ERR)."
+  (ignore mr-id discussion-id note-id callback directory)
+  (user-error "Forge provider `%s' does not support deleting comments" provider))
 
 (provide 'code-review-forge)
 ;;; code-review-forge.el ends here

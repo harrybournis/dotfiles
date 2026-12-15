@@ -9,6 +9,9 @@
 ;; - General MR comments and outdated/unmatched diff threads as
 ;;   collapsible `magit-section's
 ;; - Comment navigation and visibility toggles
+;; - A compose buffer for new comments and replies, plus commands to
+;;   resolve a thread and open it read-only.  The review-buffer
+;;   commands are not bound; invoke them with `M-x'.
 
 ;;; Code:
 
@@ -19,6 +22,13 @@
 (require 'magit-section)
 (require 'code-review-diff)
 (require 'code-review-forge)
+
+(defvar code-review--mr)
+(defvar code-review--threads)
+(defvar code-review--pinned-buffer-p)
+(defvar code-review--source-buffer)
+(declare-function code-review-fetch-comments "code-review-mode" ())
+(declare-function markdown-mode "markdown-mode" ())
 
 ;;; Customization & Faces
 
@@ -531,6 +541,390 @@ extends to the window edge."
             (code-review-comments--schedule-reflow)))))))
 
 (add-hook 'window-size-change-functions #'code-review-comments--on-window-size)
+
+;;; Comment Targets
+
+(defun code-review-comments--require-review ()
+  "Signal a `user-error' unless the current buffer is reviewing an MR.
+Return the buffer's `code-review-mr'."
+  (unless (derived-mode-p 'code-review-mode)
+    (user-error "Not in a `code-review-mode' buffer"))
+  (unless code-review--mr
+    (user-error "No merge request in this buffer; run `code-review-fetch-comments' first"))
+  code-review--mr)
+
+(defun code-review-comments--primary-buffer ()
+  "Return the review buffer that should be refreshed after a write.
+The pinned companion refreshes its source buffer, which then updates
+the companion."
+  (if (and (bound-and-true-p code-review--pinned-buffer-p)
+           (buffer-live-p code-review--source-buffer))
+      code-review--source-buffer
+    (current-buffer)))
+
+(defun code-review-comments--file-section (file-path)
+  "Return the diff file section for FILE-PATH, ignoring diffstat entries."
+  (let (found)
+    (cl-labels ((walk (sec)
+                  (when (and sec (not found))
+                    (when (and (eq (oref sec type) 'file)
+                               (equal (oref sec value) file-path)
+                               (let ((parent (oref sec parent)))
+                                 (not (and parent
+                                           (eq (oref parent type) 'diffstat)))))
+                      (setq found sec))
+                    (dolist (child (oref sec children))
+                      (walk child)))))
+      (when magit-root-section
+        (walk magit-root-section)))
+    found))
+
+(defun code-review-comments--line-info (pos)
+  "Return a plist describing the diff line at POS, or nil.
+Keys are :file, :old-line, :new-line, and :line-type."
+  (let (found)
+    (when magit-root-section
+      (code-review-diff-walk-hunk-lines
+       magit-root-section
+       (lambda (file-path old-line new-line line-type bol eol)
+         (when (and (<= bol pos) (<= pos eol))
+           (setq found (list :file file-path
+                             :old-line old-line
+                             :new-line new-line
+                             :line-type line-type))))))
+    found))
+
+(defun code-review-comments--diff-line-at-point ()
+  "Return diff-line info for point, including a comment under that line.
+Only `add', `del', and `context' lines are commentable."
+  (save-excursion
+    (when (get-text-property (point) 'code-review-comment-line)
+      (while (and (> (point) (point-min))
+                  (get-text-property (point) 'code-review-comment-line))
+        (forward-line -1)))
+    (let ((info (code-review-comments--line-info (point))))
+      (and info
+           (memq (plist-get info :line-type) '(add del context))
+           info))))
+
+(defun code-review-comments--position-for-line (mr info)
+  "Build an inline comment position plist for MR and diff-line INFO."
+  (let ((base (code-review-mr-base-sha mr))
+        (start (code-review-mr-start-sha mr))
+        (head (code-review-mr-head-sha mr)))
+    (unless (and (stringp base) (not (string-empty-p base))
+                 (stringp start) (not (string-empty-p start))
+                 (stringp head) (not (string-empty-p head)))
+      (user-error "MR !%s has no diff SHAs; open it with `code-review-open-mr'"
+                  (code-review-mr-id mr)))
+    (let* ((file (plist-get info :file))
+           (sec (code-review-comments--file-section file))
+           (source (and sec (cl-typep sec 'magit-file-section) (oref sec source))))
+      (list :old-path (or source file)
+            :new-path file
+            :old-line (plist-get info :old-line)
+            :new-line (plist-get info :new-line)
+            :base-sha base
+            :start-sha start
+            :head-sha head))))
+
+(defun code-review-comments--threads-at (pos)
+  "Return review threads anchored at POS, or nil.
+Looks at an inline comment line, a comment section, or the comment
+block on the line after a diff line."
+  (or (get-text-property pos 'code-review-threads)
+      (save-excursion
+        (goto-char pos)
+        (let ((sec (magit-current-section)))
+          (when (and (eieio-object-p sec)
+                     (eq (oref sec type) 'comment-thread)
+                     (code-review-thread-p (oref sec value)))
+            (list (oref sec value)))))
+      (save-excursion
+        (goto-char pos)
+        (forward-line 1)
+        (and (< (point) (point-max))
+             (get-text-property (point) 'code-review-threads)))))
+
+(defun code-review-comments--thread-label (thread)
+  "Return a one-line label for THREAD."
+  (let ((note (car (code-review-thread-notes thread))))
+    (format "@%s %s: %s"
+            (if note (code-review-note-author note) "?")
+            (code-review-thread-id thread)
+            (code-review-comments--first-line
+             (if note (code-review-note-body note) "")
+             60))))
+
+(defun code-review-comments--select-thread (prompt)
+  "Return the review thread at point, prompting with PROMPT if several."
+  (let ((threads (code-review-comments--threads-at (point))))
+    (unless threads
+      (user-error "No review thread at point"))
+    (if (= (length threads) 1)
+        (car threads)
+      (let* ((choices (mapcar (lambda (th)
+                                (cons (code-review-comments--thread-label th) th))
+                              threads))
+             (pick (completing-read prompt (mapcar #'car choices) nil t)))
+        (cdr (assoc pick choices))))))
+
+(defun code-review-comments--thread-location (thread)
+  "Return a short location string for THREAD."
+  (if (eq (code-review-thread-kind thread) 'general)
+      "this MR"
+    (format "%s:%s"
+            (or (code-review-thread-new-path thread)
+                (code-review-thread-old-path thread)
+                "?")
+            (or (code-review-thread-new-line thread)
+                (code-review-thread-old-line thread)
+                "?"))))
+
+(defun code-review-comments--format-thread-plain (thread)
+  "Return the full text of THREAD for a read-only view."
+  (concat
+   (format "Thread %s\n" (code-review-thread-id thread))
+   (format "Location: %s\n" (code-review-comments--thread-location thread))
+   (if (code-review-thread-resolved-p thread) "Status: resolved\n" "")
+   "\n"
+   (mapconcat
+    (lambda (note)
+      (format "@%s %s\n%s\n"
+              (code-review-note-author note)
+              (or (code-review-note-created-at note) "")
+              (string-trim-right (or (code-review-note-body note) ""))))
+    (code-review-thread-notes thread)
+    "\n")))
+
+;;; Comment Composer
+
+(defvar-local code-review-comment--spec nil
+  "Plist describing the comment this composer will submit.
+Keys: :action (`inline', `reply', or `general'), :mr, :thread,
+:position, :source, :directory, :header.")
+
+(defvar-local code-review-comment--submitting nil
+  "Non-nil while this composer is waiting for the forge write to finish.")
+
+(defvar-keymap code-review-comment-mode-map
+  :doc "Keymap for `code-review-comment-mode'."
+  :parent text-mode-map
+  "C-c C-c" #'code-review-comment-submit
+  "C-c C-k" #'code-review-comment-cancel)
+
+(defun code-review-comment--maybe-markdown ()
+  "Fontify this composer as Markdown when `markdown-mode' is available.
+`C-c C-c' stays bound to `code-review-comment-submit'."
+  (when (require 'markdown-mode nil t)
+    (condition-case nil
+        (progn
+          (let ((defaults
+                 (with-current-buffer (get-buffer-create " *code-review-markdown*")
+                   (unless (eq major-mode 'markdown-mode)
+                     (delay-mode-hooks (markdown-mode)))
+                   font-lock-defaults)))
+            (when defaults
+              (setq-local font-lock-defaults defaults)
+              (font-lock-mode 1)))
+          (when (and (boundp 'markdown-mode-map) (keymapp markdown-mode-map))
+            (set-keymap-parent code-review-comment-mode-map markdown-mode-map)))
+      (error nil))))
+
+(define-derived-mode code-review-comment-mode text-mode "Review-Comment"
+  "Major mode for composing a code review comment.
+Submit with `code-review-comment-submit' and cancel with
+`code-review-comment-cancel'.  When `markdown-mode' can be loaded,
+the buffer uses its fontification.
+
+\\{code-review-comment-mode-map}"
+  (code-review-comment--maybe-markdown))
+
+(define-derived-mode code-review-comment-view-mode special-mode "Review-Thread"
+  "Read-only view of one code review thread."
+  :interactive nil)
+
+(defun code-review-comment--create-buffer (spec)
+  "Return a composer buffer for SPEC without displaying it."
+  (let ((buf (generate-new-buffer "*code-review-comment*")))
+    (with-current-buffer buf
+      (code-review-comment-mode)
+      (setq code-review-comment--spec spec)
+      (setq header-line-format
+            (list (or (plist-get spec :header) "Review comment"))))
+    buf))
+
+(defun code-review-comment--display (buf)
+  "Show composer BUF at the bottom of the frame and select it."
+  (let ((win (display-buffer
+              buf
+              '((display-buffer-at-bottom)
+                (window-height . 10)
+                (inhibit-same-window . t)))))
+    (when (window-live-p win)
+      (select-window win))
+    buf))
+
+(defun code-review-comment-compose (spec)
+  "Open a composer buffer for SPEC and return it.
+SPEC is the plist stored in `code-review-comment--spec'."
+  (code-review-comment--display (code-review-comment--create-buffer spec)))
+
+(defun code-review-comment--compose-spec (action &rest extra)
+  "Return a composer plist for ACTION in the current review buffer.
+EXTRA is appended and may override :header, :thread, and :position."
+  (let* ((mr (code-review-comments--require-review))
+         (source (code-review-comments--primary-buffer)))
+    (append (list :action action
+                  :mr mr
+                  :source source
+                  :directory (buffer-local-value 'default-directory source))
+            extra)))
+
+(defun code-review-comment-submit ()
+  "Submit the comment in the current composer buffer."
+  (interactive)
+  (unless (derived-mode-p 'code-review-comment-mode)
+    (user-error "Not in a review comment buffer"))
+  (let* ((spec code-review-comment--spec)
+         (body (string-trim
+                (buffer-substring-no-properties (point-min) (point-max))))
+         (mr (plist-get spec :mr))
+         (source (plist-get spec :source))
+         (buf (current-buffer)))
+    (when (string-empty-p body)
+      (user-error "Comment body is empty"))
+    (when code-review-comment--submitting
+      (user-error "Comment is already being sent"))
+    (setq code-review-comment--submitting t)
+    (let ((callback
+           (lambda (_result err)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (setq code-review-comment--submitting nil)))
+             (if err
+                 (message "Comment failed: %s" err)
+               (when (buffer-live-p buf)
+                 (kill-buffer buf))
+               (when (buffer-live-p source)
+                 (with-current-buffer source
+                   (code-review-fetch-comments)))
+               (message "Comment posted")))))
+      (condition-case err
+          (pcase (plist-get spec :action)
+            ('reply
+             (code-review-forge-post-reply
+              (code-review-mr-provider mr)
+              (code-review-mr-id mr)
+              (code-review-thread-id (plist-get spec :thread))
+              body callback (plist-get spec :directory)))
+            ('inline
+             (code-review-forge-post-inline-comment
+              (code-review-mr-provider mr)
+              (code-review-mr-id mr)
+              (plist-get spec :position)
+              body callback (plist-get spec :directory)))
+            ('general
+             (code-review-forge-post-general-note
+              (code-review-mr-provider mr)
+              (code-review-mr-id mr)
+              body callback (plist-get spec :directory)))
+            (_ (user-error "Unknown comment action")))
+        (error
+         (setq code-review-comment--submitting nil)
+         (signal (car err) (cdr err)))))))
+
+(defun code-review-comment-cancel ()
+  "Abandon the comment in the current composer buffer."
+  (interactive)
+  (unless (derived-mode-p 'code-review-comment-mode)
+    (user-error "Not in a review comment buffer"))
+  (kill-buffer (current-buffer))
+  (message "Comment canceled"))
+
+;;; Interactive Commands
+;;
+;; These are intentionally not bound in `code-review-mode-map'.
+;; Invoke them with `M-x'.
+
+(defun code-review-comment-new ()
+  "Compose a new comment on the diff line at point.
+Outside a diff hunk, compose a general comment on the merge request.
+Invoke with `M-x'."
+  (interactive)
+  (let ((mr (code-review-comments--require-review))
+        (info (code-review-comments--diff-line-at-point)))
+    (if info
+        (let ((position (code-review-comments--position-for-line mr info)))
+          (code-review-comment-compose
+           (code-review-comment--compose-spec
+            'inline
+            :position position
+            :header (format "New comment on %s:%s"
+                            (plist-get position :new-path)
+                            (or (plist-get position :new-line)
+                                (plist-get position :old-line))))))
+      (code-review-comment-compose
+       (code-review-comment--compose-spec
+        'general
+        :header (format "New comment on MR !%s" (code-review-mr-id mr)))))))
+
+(defun code-review-comment-reply ()
+  "Compose a reply to the review thread at point.
+When the line has several threads, prompt for one.  Invoke with `M-x'."
+  (interactive)
+  (code-review-comments--require-review)
+  (let* ((thread (code-review-comments--select-thread "Reply to thread: "))
+         (note (car (code-review-thread-notes thread))))
+    (code-review-comment-compose
+     (code-review-comment--compose-spec
+      'reply
+      :thread thread
+      :header (format "Reply to @%s on %s"
+                      (if note (code-review-note-author note) "?")
+                      (code-review-comments--thread-location thread))))))
+
+(defun code-review-comment-toggle-resolve ()
+  "Resolve or unresolve the review thread at point.
+When the line has several threads, prompt for one.  Invoke with `M-x'."
+  (interactive)
+  (let* ((mr (code-review-comments--require-review))
+         (thread (code-review-comments--select-thread "Resolve thread: "))
+         (source (code-review-comments--primary-buffer))
+         (resolved (not (code-review-thread-resolved-p thread))))
+    (unless (code-review-thread-resolvable-p thread)
+      (user-error "This thread cannot be resolved"))
+    (code-review-forge-set-resolved
+     (code-review-mr-provider mr)
+     (code-review-mr-id mr)
+     (code-review-thread-id thread)
+     resolved
+     (lambda (_result err)
+       (if err
+           (message "Could not %s thread: %s"
+                    (if resolved "resolve" "unresolve") err)
+         (when (buffer-live-p source)
+           (with-current-buffer source
+             (code-review-fetch-comments)))
+         (message "Thread %s" (if resolved "resolved" "unresolved"))))
+     (buffer-local-value 'default-directory source))))
+
+(defun code-review-comment-inspect ()
+  "Open the review thread at point in a read-only buffer.
+When the line has several threads, prompt for one.  Invoke with `M-x'."
+  (interactive)
+  (let* ((thread (code-review-comments--select-thread "Inspect thread: "))
+         (buf (get-buffer-create
+               (format "*code-review-thread:%s*" (code-review-thread-id thread)))))
+    (with-current-buffer buf
+      (unless (eq major-mode 'code-review-comment-view-mode)
+        (code-review-comment-view-mode))
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (code-review-comments--format-thread-plain thread))
+        (goto-char (point-min))))
+    (pop-to-buffer buf)
+    buf))
 
 (provide 'code-review-comments)
 ;;; code-review-comments.el ends here

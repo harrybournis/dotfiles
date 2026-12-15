@@ -15,6 +15,10 @@
 ;; - Toggleable old/new source file line numbers per diff hunk
 ;; - File reordering and file/hunk pinning, optionally also in another buffer or side frame
 ;; - Per-commit and per-range persistent review state
+;; - Posting, replying to, resolving, and reading MR comments.
+;;   Those commands are not bound; invoke them with `M-x':
+;;   `code-review-comment-new', `code-review-comment-reply',
+;;   `code-review-comment-toggle-resolve', `code-review-comment-inspect'
 
 ;;; Code:
 

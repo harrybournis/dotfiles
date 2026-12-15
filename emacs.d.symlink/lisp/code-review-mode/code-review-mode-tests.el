@@ -1246,5 +1246,292 @@ Binary files pic.png and pic.png differ
                     (when (buffer-live-p buf) (kill-buffer buf))))))))
       (delete-directory dir t))))
 
+;;; Forge Iteration 3 Tests: Write Payloads, Composer, Resolve
+
+(defun code-review-test--sample-mr ()
+  "Return an MR struct with the SHAs an inline comment needs."
+  (code-review-mr--create
+   :id 7 :title "Write" :provider 'gitlab
+   :base-sha "base" :start-sha "start" :head-sha "head"))
+
+(defun code-review-test--kill-comment-buffers ()
+  "Kill leftover composer and thread-view buffers."
+  (dolist (buf (buffer-list))
+    (when (and (buffer-live-p buf)
+               (string-match-p "\\`\\*code-review-\\(comment\\|thread:\\)"
+                               (buffer-name buf)))
+      (kill-buffer buf))))
+
+(defun code-review-test--capture-write (fn)
+  "Call FN while recording one `code-review-forge-run-async' invocation.
+Return (PROGRAM ARGS DIRECTORY INPUT)."
+  (let (call)
+    (cl-letf (((symbol-function 'code-review-forge-run-async)
+               (lambda (program args callback &optional directory input)
+                 (setq call (list program args directory input))
+                 (funcall callback "{\"id\":1}" nil)
+                 nil)))
+      (funcall fn))
+    call))
+
+(ert-deftest code-review-test-gitlab-write-payloads ()
+  (let* ((body "@alice `code` \"quoted\"\nsecond line")
+         (base '(:base-sha "base" :start-sha "start" :head-sha "head"
+                 :old-path "foo.rb" :new-path "foo.rb")))
+    ;; Added lines send only new_line, deleted lines only old_line,
+    ;; context lines send both.  The body is JSON, not a shell argument.
+    (dolist (case '((nil 42) (7 nil) (4 9)))
+      (let* ((old (car case))
+             (new (cadr case))
+             (json (code-review-forge-gitlab--inline-payload
+                    (append base
+                            (and old (list :old-line old))
+                            (and new (list :new-line new)))
+                    body))
+             (data (code-review-forge-parse-json-pages json))
+             (pos (alist-get 'position data)))
+        (should (equal (alist-get 'body data) body))
+        (should (equal (alist-get 'position_type pos) "text"))
+        (should (equal (alist-get 'base_sha pos) "base"))
+        (should (equal (alist-get 'start_sha pos) "start"))
+        (should (equal (alist-get 'head_sha pos) "head"))
+        (should (equal (alist-get 'old_path pos) "foo.rb"))
+        (should (equal (alist-get 'new_path pos) "foo.rb"))
+        (if old
+            (should (equal (alist-get 'old_line pos) old))
+          (should-not (assq 'old_line pos)))
+        (if new
+            (should (equal (alist-get 'new_line pos) new))
+          (should-not (assq 'new_line pos)))))
+    (let ((reply (code-review-forge-parse-json-pages
+                  (code-review-forge-gitlab--body-payload body))))
+      (should (equal (alist-get 'body reply) body)))
+    (should (eq (alist-get 'resolved
+                           (code-review-forge-parse-json-pages
+                            (code-review-forge-gitlab--resolved-payload t)))
+                t))
+    (let ((off (code-review-forge-parse-json-pages
+                (code-review-forge-gitlab--resolved-payload nil))))
+      (should (assq 'resolved off))
+      (should-not (alist-get 'resolved off)))))
+
+(ert-deftest code-review-test-gitlab-write-requests ()
+  (let* ((pos '(:base-sha "base" :start-sha "start" :head-sha "head"
+                :old-path "a.txt" :new-path "b.txt" :new-line 3))
+         (inline (code-review-test--capture-write
+                  (lambda ()
+                    (code-review-forge-post-inline-comment
+                     'gitlab 7 pos "nit" #'ignore "/repo"))))
+         (reply (code-review-test--capture-write
+                 (lambda ()
+                   (code-review-forge-post-reply
+                    'gitlab 7 "disc/1" "reply" #'ignore "/repo"))))
+         (note (code-review-test--capture-write
+                (lambda ()
+                  (code-review-forge-post-general-note
+                   'gitlab 7 "general" #'ignore "/repo"))))
+         (resolved (code-review-test--capture-write
+                    (lambda ()
+                      (code-review-forge-set-resolved
+                       'gitlab 7 "disc/1" nil #'ignore "/repo"))))
+         (edit (code-review-test--capture-write
+                (lambda ()
+                  (code-review-forge-edit-note
+                   'gitlab 7 "disc/1" 9 "edited" #'ignore "/repo"))))
+         (delete (code-review-test--capture-write
+                  (lambda ()
+                    (code-review-forge-delete-note
+                     'gitlab 7 "disc/1" 9 #'ignore "/repo")))))
+    (dolist (call (list inline reply note resolved edit))
+      (should (equal (car call) "glab"))
+      (should (equal (nth 2 call) "/repo"))
+      (let ((args (nth 1 call)))
+        (should (equal (seq-take args 2) '("api" "-X")))
+        (should (member "Content-Type: application/json" args))
+        (should (member "--input" args))
+        (should (member "-" args))
+        (should-not (member "-f" args))))
+    (should (equal (nth 2 (nth 1 inline)) "POST"))
+    (should (equal (car (last (nth 1 inline)))
+                   "projects/:fullpath/merge_requests/7/discussions"))
+    (let ((data (code-review-forge-parse-json-pages (nth 3 inline))))
+      (should (equal (alist-get 'body data) "nit"))
+      (should (= (alist-get 'new_line (alist-get 'position data)) 3))
+      (should (equal (alist-get 'new_path (alist-get 'position data)) "b.txt")))
+    (should (equal (car (last (nth 1 reply)))
+                   "projects/:fullpath/merge_requests/7/discussions/disc%2F1/notes"))
+    (should (equal (car (last (nth 1 note)))
+                   "projects/:fullpath/merge_requests/7/notes"))
+    (should (equal (nth 2 (nth 1 resolved)) "PUT"))
+    (should (string-search "\"resolved\":false" (nth 3 resolved)))
+    (should (equal (nth 2 (nth 1 edit)) "PUT"))
+    (should (equal (alist-get 'body
+                              (code-review-forge-parse-json-pages (nth 3 edit)))
+                   "edited"))
+    (should (equal (nth 1 delete)
+                   '("api" "-X" "DELETE"
+                     "projects/:fullpath/merge_requests/7/discussions/disc%2F1/notes/9")))
+    (should-not (nth 3 delete))
+    (should-error
+     (code-review-forge-post-reply 'github 1 "d" "x" #'ignore)
+     :type 'user-error)))
+
+(ert-deftest code-review-test-comment-composer-submit-cancel ()
+  (let* ((mr (code-review-test--sample-mr))
+         (body "@alice `code` \"quoted\"\nsecond")
+         (spec (list :action 'inline :mr mr :source nil :directory "/repo"
+                     :header "New comment on foo.rb:3"
+                     :position '(:old-path "foo.rb" :new-path "foo.rb"
+                                 :new-line 3 :base-sha "base"
+                                 :start-sha "start" :head-sha "head")))
+         (calls nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'code-review-forge-run-async)
+                   (lambda (program args callback &optional directory input)
+                     (push (list program args directory input) calls)
+                     (funcall callback "{\"id\":\"d1\"}" nil)
+                     nil)))
+          (let ((buf (code-review-comment--create-buffer spec)))
+            (with-current-buffer buf
+              (should (eq major-mode 'code-review-comment-mode))
+              (should (equal header-line-format '("New comment on foo.rb:3")))
+              (should (eq (key-binding (kbd "C-c C-c")) #'code-review-comment-submit))
+              (should (eq (key-binding (kbd "C-c C-k")) #'code-review-comment-cancel))
+              (should-error (code-review-comment-submit) :type 'user-error)
+              (insert "   ")
+              (should-error (code-review-comment-submit) :type 'user-error)
+              (erase-buffer)
+              (insert body)
+              (code-review-comment-submit))
+            (should-not (buffer-live-p buf))
+            (should (= (length calls) 1))
+            (let* ((call (car calls))
+                   (data (code-review-forge-parse-json-pages (nth 3 call))))
+              (should (equal (car call) "glab"))
+              (should (equal (nth 2 call) "/repo"))
+              (should (equal (car (last (nth 1 call)))
+                             "projects/:fullpath/merge_requests/7/discussions"))
+              (should (equal (alist-get 'body data) body))
+              (should-not (assq 'old_line (alist-get 'position data)))
+              (should (= (alist-get 'new_line (alist-get 'position data)) 3))))
+          (setq calls nil)
+          (let ((buf (code-review-comment--create-buffer spec)))
+            (with-current-buffer buf
+              (insert "will not be sent")
+              (code-review-comment-cancel))
+            (should-not (buffer-live-p buf))
+            (should (null calls))))
+      (code-review-test--kill-comment-buffers))))
+
+(ert-deftest code-review-test-comment-commands-use-diff-line ()
+  (code-review-test--kill-comment-buffers)
+  (unwind-protect
+      (save-window-excursion
+        (code-review-test--with-washed-buffer
+         code-review-test--sample-diff
+         (lambda ()
+           (let ((review (current-buffer)))
+             (cl-labels ((back () (set-buffer review))
+                         (drop (buf)
+                           (when (buffer-live-p buf)
+                             (with-current-buffer buf
+                               (code-review-comment-cancel)))
+                           (back)))
+               (dolist (cmd '(code-review-comment-new
+                              code-review-comment-reply
+                              code-review-comment-toggle-resolve
+                              code-review-comment-inspect))
+                 (should (commandp cmd))
+                 (should-not (where-is-internal cmd code-review-mode-map)))
+               (setq code-review--mr (code-review-mr--create :id 7 :provider 'gitlab))
+               (goto-char (point-min))
+               (re-search-forward "^\\+line2b")
+               (should-error (code-review-comment-new) :type 'user-error)
+               (back)
+               (setq code-review--mr (code-review-test--sample-mr))
+               (goto-char (point-min))
+               (let ((buf (code-review-comment-new)))
+                 (with-current-buffer buf
+                   (should (eq (plist-get code-review-comment--spec :action) 'general)))
+                 (drop buf))
+               (goto-char (point-min))
+               (re-search-forward "^\\+line2b")
+               (let* ((buf (code-review-comment-new))
+                      (pos (with-current-buffer buf
+                             (plist-get code-review-comment--spec :position))))
+                 (should (null (plist-get pos :old-line)))
+                 (should (= (plist-get pos :new-line) 3))
+                 (should (equal (plist-get pos :old-path) "alpha.txt"))
+                 (should (equal (plist-get pos :new-path) "alpha.txt"))
+                 (drop buf))
+               (goto-char (point-min))
+               (re-search-forward "^-line2$")
+               (let* ((buf (code-review-comment-new))
+                      (pos (with-current-buffer buf
+                             (plist-get code-review-comment--spec :position))))
+                 (should (= (plist-get pos :old-line) 2))
+                 (should (null (plist-get pos :new-line)))
+                 (drop buf))
+               (goto-char (point-min))
+               (re-search-forward "^ foo$")
+               (let* ((buf (code-review-comment-new))
+                      (pos (with-current-buffer buf
+                             (plist-get code-review-comment--spec :position))))
+                 (should (equal (plist-get pos :new-path) "beta.txt"))
+                 (should (= (plist-get pos :old-line) 1))
+                 (should (= (plist-get pos :new-line) 1))
+                 (drop buf))
+               (setq code-review--threads (code-review-test--sample-threads))
+               (code-review--rerender-from-cache)
+               (goto-char (point-min))
+               (re-search-forward "General MR note")
+               (let ((err (should-error (code-review-comment-toggle-resolve)
+                                        :type 'user-error)))
+                 (should (string-search "cannot be resolved"
+                                        (error-message-string err))))
+               (back)
+               (goto-char (point-min))
+               (re-search-forward "Check line2b")
+               (let ((buf (code-review-comment-reply)))
+                 (with-current-buffer buf
+                   (should (eq (plist-get code-review-comment--spec :action) 'reply))
+                   (should (equal (code-review-thread-id
+                                   (plist-get code-review-comment--spec :thread))
+                                  "t-add"))
+                   (should (string-search
+                            "@bob"
+                            (plist-get code-review-comment--spec :header))))
+                 (drop buf))
+               (goto-char (point-min))
+               (re-search-forward "Check line2b")
+               (let ((view (code-review-comment-inspect)))
+                 (with-current-buffer view
+                   (should buffer-read-only)
+                   (should (eq major-mode 'code-review-comment-view-mode))
+                   (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+                     (should (string-search "Check line2b edge case" text))
+                     (should (string-search "Good catch, fixed!" text))
+                     (should (string-search "alpha.txt:3" text)))))
+               (back)
+               (goto-char (point-min))
+               (re-search-forward "Check line2b")
+               (let (calls)
+                 (cl-letf (((symbol-function 'code-review-forge-run-async)
+                            (lambda (program args callback &optional directory input)
+                              (push (list program args directory input) calls)
+                              (funcall callback "[]" nil)
+                              nil)))
+                   (code-review-comment-toggle-resolve)
+                   (setq calls (nreverse calls))
+                   (should (>= (length calls) 1))
+                   (should (equal (nth 2 (nth 1 (car calls))) "PUT"))
+                   (should (equal (car (last (nth 1 (car calls))))
+                                  "projects/:fullpath/merge_requests/7/discussions/t-add"))
+                   (should (eq (alist-get 'resolved
+                                          (code-review-forge-parse-json-pages
+                                           (nth 3 (car calls))))
+                               t)))))))))
+    (code-review-test--kill-comment-buffers)))
+
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here

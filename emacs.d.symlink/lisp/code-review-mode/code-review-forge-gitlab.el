@@ -3,7 +3,10 @@
 ;;; Commentary:
 
 ;; GitLab forge provider using the `glab api' CLI to fetch Merge Request
-;; metadata and inline/general code review discussions.
+;; metadata and inline/general code review discussions, and to post
+;; replies, inline comments, general notes, and thread resolution.
+;; Comment bodies are sent as a JSON request body on stdin so quotes,
+;; newlines, and leading "@" are preserved.
 
 ;;; Code:
 
@@ -203,6 +206,128 @@
                 (code-review-forge-gitlab-parse-discussions data)
                 nil)))
    t directory))
+
+;;; JSON Write Payloads
+
+(defun code-review-forge-gitlab--endpoint (mr-id &rest parts)
+  "Return a `glab' project endpoint under merge request MR-ID.
+PARTS are path segments appended after the merge request id."
+  (apply #'concat
+         (format "projects/:fullpath/merge_requests/%s" mr-id)
+         (mapcar (lambda (part)
+                   (concat "/" (url-hexify-string (format "%s" part))))
+                 parts)))
+
+(defun code-review-forge-gitlab--body-payload (body)
+  "Return a JSON request body whose `body' field is BODY."
+  (json-serialize `((body . ,body))))
+
+(defun code-review-forge-gitlab--resolved-payload (resolved-p)
+  "Return a JSON request body setting `resolved' from RESOLVED-P."
+  (json-serialize `((resolved . ,(if resolved-p t :false)))))
+
+(defun code-review-forge-gitlab--inline-payload (position body)
+  "Return JSON for a new inline discussion BODY at POSITION.
+POSITION is a plist: :base-sha, :start-sha, :head-sha, :old-path,
+:new-path, and whichever of :old-line and :new-line apply.
+A missing line number is omitted so added lines send only `new_line'
+and deleted lines send only `old_line'."
+  (let ((pos `((position_type . "text")
+               (base_sha . ,(plist-get position :base-sha))
+               (start_sha . ,(plist-get position :start-sha))
+               (head_sha . ,(plist-get position :head-sha))
+               (old_path . ,(plist-get position :old-path))
+               (new_path . ,(plist-get position :new-path)))))
+    (when (plist-get position :old-line)
+      (setq pos (append pos `((old_line . ,(plist-get position :old-line))))))
+    (when (plist-get position :new-line)
+      (setq pos (append pos `((new_line . ,(plist-get position :new-line))))))
+    (json-serialize `((body . ,body) (position . ,pos)))))
+
+(defun code-review-forge-gitlab--write-args (method endpoint &optional send-input)
+  "Build `glab api' args for METHOD and ENDPOINT.
+When SEND-INPUT is non-nil, the request body is read from stdin."
+  (append (list "api" "-X" method)
+          (when send-input
+            (list "-H" "Content-Type: application/json" "--input" "-"))
+          (list endpoint)))
+
+(defun code-review-forge-gitlab--api-write (method endpoint payload callback &optional directory)
+  "Send PAYLOAD to ENDPOINT with HTTP METHOD and call (CALLBACK DATA ERR).
+PAYLOAD is a JSON string, or nil when the request has no body."
+  (code-review-forge-run-async
+   code-review-glab-executable
+   (code-review-forge-gitlab--write-args method endpoint payload)
+   (lambda (stdout err)
+     (if err
+         (funcall callback nil err)
+       (condition-case parse-err
+           (funcall callback
+                    (and stdout
+                         (not (string-empty-p (string-trim stdout)))
+                         (code-review-forge-parse-json-pages stdout))
+                    nil)
+         (error
+          (funcall callback nil
+                   (format "Failed to parse glab JSON: %s"
+                           (error-message-string parse-err)))))))
+   directory
+   payload))
+
+(cl-defmethod code-review-forge-post-reply
+    ((_provider (eql gitlab)) mr-id discussion-id body callback &optional directory)
+  "Post BODY as a reply on a GitLab discussion."
+  (code-review-forge-gitlab--api-write
+   "POST"
+   (code-review-forge-gitlab--endpoint mr-id "discussions" discussion-id "notes")
+   (code-review-forge-gitlab--body-payload body)
+   callback directory))
+
+(cl-defmethod code-review-forge-post-inline-comment
+    ((_provider (eql gitlab)) mr-id position body callback &optional directory)
+  "Post BODY as a new GitLab inline diff discussion at POSITION."
+  (code-review-forge-gitlab--api-write
+   "POST"
+   (code-review-forge-gitlab--endpoint mr-id "discussions")
+   (code-review-forge-gitlab--inline-payload position body)
+   callback directory))
+
+(cl-defmethod code-review-forge-post-general-note
+    ((_provider (eql gitlab)) mr-id body callback &optional directory)
+  "Post BODY as a general GitLab merge request note."
+  (code-review-forge-gitlab--api-write
+   "POST"
+   (code-review-forge-gitlab--endpoint mr-id "notes")
+   (code-review-forge-gitlab--body-payload body)
+   callback directory))
+
+(cl-defmethod code-review-forge-set-resolved
+    ((_provider (eql gitlab)) mr-id discussion-id resolved-p callback &optional directory)
+  "Resolve or unresolve a GitLab discussion."
+  (code-review-forge-gitlab--api-write
+   "PUT"
+   (code-review-forge-gitlab--endpoint mr-id "discussions" discussion-id)
+   (code-review-forge-gitlab--resolved-payload resolved-p)
+   callback directory))
+
+(cl-defmethod code-review-forge-edit-note
+    ((_provider (eql gitlab)) mr-id discussion-id note-id body callback &optional directory)
+  "Replace a GitLab discussion note."
+  (code-review-forge-gitlab--api-write
+   "PUT"
+   (code-review-forge-gitlab--endpoint
+    mr-id "discussions" discussion-id "notes" note-id)
+   (code-review-forge-gitlab--body-payload body)
+   callback directory))
+
+(cl-defmethod code-review-forge-delete-note
+    ((_provider (eql gitlab)) mr-id discussion-id note-id callback &optional directory)
+  "Delete a GitLab discussion note."
+  (code-review-forge-gitlab--api-write
+   "DELETE"
+   (code-review-forge-gitlab--endpoint
+    mr-id "discussions" discussion-id "notes" note-id)
+   nil callback directory))
 
 (provide 'code-review-forge-gitlab)
 ;;; code-review-forge-gitlab.el ends here
