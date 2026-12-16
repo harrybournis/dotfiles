@@ -1379,12 +1379,73 @@ Binary files pic.png and pic.png differ
                   (unwind-protect
                       (with-current-buffer buf
                         (should (eq major-mode 'code-review-mode))
+                        (should magit-buffer-locked-p)
+                        (should (equal (magit-buffer-value) "MR !99"))
                         (should (= (code-review-mr-id code-review--mr) 99))
                         (should (= (length (code-review-test--inline-comments)) 1))
                         (should (string-search
                                  "Nice MR change"
                                  (cdr (car (code-review-test--inline-comments))))))
                     (when (buffer-live-p buf) (kill-buffer buf))))))))
+      (delete-directory dir t))))
+
+(ert-deftest code-review-test-mr-buffers-stay-locked ()
+  "An MR buffer stays put when another review or another MR is opened."
+  (let ((dir (make-temp-file "code-review-mr-lock-" t))
+        (code-review-state-file nil)
+        buffers)
+    (unwind-protect
+        (let ((default-directory (file-name-as-directory dir))
+              (magit-display-buffer-function
+               #'magit-display-buffer-same-window-except-diff-v1))
+          (call-process "git" nil nil nil "init" "-b" "feat")
+          (call-process "git" nil nil nil "config" "user.name" "Test")
+          (call-process "git" nil nil nil "config" "user.email" "test@example.com")
+          (with-temp-file (expand-file-name "alpha.txt" dir) (insert "line1\n"))
+          (call-process "git" nil nil nil "add" ".")
+          (call-process "git" nil nil nil "commit" "-m" "Base")
+          (let ((base-sha (magit-rev-parse "HEAD")))
+            (with-temp-file (expand-file-name "alpha.txt" dir) (insert "line1\nline2\n"))
+            (call-process "git" nil nil nil "add" ".")
+            (call-process "git" nil nil nil "commit" "-m" "Head")
+            (let* ((head-sha (magit-rev-parse "HEAD"))
+                   (mr-99 (code-review-mr--create
+                           :id 99 :title "First" :provider 'gitlab
+                           :base-sha base-sha :start-sha base-sha :head-sha head-sha))
+                   (mr-100 (code-review-mr--create
+                            :id 100 :title "Second" :provider 'gitlab
+                            :base-sha base-sha :start-sha base-sha :head-sha head-sha)))
+              (cl-letf (((symbol-function 'code-review-forge-get-mr-sync)
+                         (lambda (_provider iid &rest _)
+                           (if (equal iid 100) mr-100 mr-99)))
+                        ((symbol-function 'code-review-forge-fetch-discussions)
+                         (lambda (_prov _iid cb &optional _dir)
+                           (funcall cb nil nil))))
+                (let* ((mr-buf (code-review-open-mr 99))
+                       (commit-buf (code-review-show-commit "HEAD"))
+                       (other-mr (code-review-open-mr 100)))
+                  (push mr-buf buffers)
+                  (push commit-buf buffers)
+                  (push other-mr buffers)
+                  (should (buffer-live-p mr-buf))
+                  (should-not (eq mr-buf commit-buf))
+                  (should-not (eq mr-buf other-mr))
+                  (with-current-buffer mr-buf
+                    (should magit-buffer-locked-p)
+                    (should (= (code-review-mr-id code-review--mr) 99))
+                    (should (string-match-p "MR !99" (buffer-name))))
+                  (with-current-buffer commit-buf
+                    (should-not magit-buffer-locked-p)
+                    (should-not code-review--mr))
+                  (with-current-buffer other-mr
+                    (should magit-buffer-locked-p)
+                    (should (= (code-review-mr-id code-review--mr) 100)))
+                  (should (eq (code-review-open-mr 99) mr-buf))
+                  (should (eq (code-review-show-commit "HEAD") commit-buf))
+                  (with-current-buffer mr-buf
+                    (should (= (code-review-mr-id code-review--mr) 99))))))))
+      (dolist (buf buffers)
+        (when (buffer-live-p buf) (kill-buffer buf)))
       (delete-directory dir t))))
 
 ;;; Forge Iteration 3 Tests: Write Payloads, Composer, Resolve

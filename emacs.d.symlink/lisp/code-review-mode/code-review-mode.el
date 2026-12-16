@@ -1177,8 +1177,13 @@ When called from the companion buffer, set the source buffer's display."
      '("--stat" "--no-ext-diff"))
 
 (cl-defmethod magit-buffer-value (&context (major-mode code-review-mode))
-  "Return buffer value identifying this `code-review-mode' buffer."
-  (list code-review--kind code-review--target magit-buffer-diff-files))
+  "Return the value that identifies this `code-review-mode' buffer.
+An MR buffer is identified by its label, such as \"MR !7\", so locking
+it keeps that request.  Other buffers are identified by their kind,
+target, and file filter."
+  (if code-review--mr
+      (code-review-mr-label code-review--mr)
+    (list code-review--kind code-review--target magit-buffer-diff-files)))
 
 ;;; Buffer Setup & Refresh
 
@@ -1263,7 +1268,9 @@ When called from the companion buffer, set the source buffer's display."
     (code-review--update-pinned-view)))
 
 (defun code-review--setup-buffer (kind target args files &optional locked mr)
-  "Create or refresh a `code-review-mode' buffer for KIND and TARGET."
+  "Create or refresh a `code-review-mode' buffer for KIND and TARGET.
+LOCKED is passed to `magit-setup-buffer'.  MR, if non-nil, is the
+`code-review-mr' stored in the buffer."
   (require 'magit)
   (let ((range (if (eq kind 'commit)
                    (format "%s^..%s" target target)
@@ -1386,7 +1393,9 @@ unstaged, staged, unmerged, or stash contexts."
 ;;;###autoload
 (defun code-review-open-mr (&optional iid)
   "Open a GitLab/forge Merge Request in `code-review-mode' with review comments.
-When IID is nil, prompts with open MRs (prioritizing the current branch)."
+When IID is nil, prompts with open MRs (prioritizing the current branch).
+The buffer is locked to that request, so another review does not reuse
+it.  Opening the same request again refreshes its buffer."
   (interactive)
   (magit-with-toplevel
     (let* ((dir default-directory)
@@ -1435,7 +1444,7 @@ When IID is nil, prompts with open MRs (prioritizing the current branch)."
             (magit-call-git "fetch")
           (user-error "Cannot diff %s without fetching its commits"
                       (code-review-mr-label mr))))
-      (let ((buf (code-review--setup-buffer 'range range nil nil nil mr)))
+      (let ((buf (code-review--setup-buffer 'range range nil nil t mr)))
         (with-current-buffer buf
           (code-review-fetch-comments))
         buf))))
