@@ -2101,6 +2101,7 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
          (default-directory (file-name-as-directory dir))
          (code-review-status-mr-count 1)
          (code-review-status-insert-mrs t)
+         (code-review-status-mr-section-open nil)
          (code-review-status-mr-cache-ttl 300)
          (code-review--status-mr-cache (make-hash-table :test 'equal))
          (code-review--status-mr-inflight (make-hash-table :test 'equal))
@@ -2129,7 +2130,10 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                     (with-current-buffer buf
                       (should (= calls 1))
                       (should (string-match-p "Loading\\.\\.\\." (buffer-string)))
-                      (should-not (string-match-p "First title" (buffer-string))))
+                      (should-not (string-match-p "First title" (buffer-string)))
+                      (should (oref (magit-get-section
+                                     '((code-review-mrs) (status)))
+                                    hidden)))
                     (funcall callback
                              (list (code-review-mr--create
                                     :id 1 :title "First title" :provider 'gitlab
@@ -2148,6 +2152,23 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                         (should (string-match-p "@ada" text))
                         (should-not (string-match-p "Second title" text))
                         (should-not (string-match-p "Loading\\.\\.\\." text)))
+                      (should (oref (magit-get-section
+                                     '((code-review-mrs) (status)))
+                                    hidden))
+                      (setq code-review-status-mr-section-open t
+                            magit-section-visibility-cache nil)
+                      (magit-refresh-buffer)
+                      (should-not (oref (magit-get-section
+                                         '((code-review-mrs) (status)))
+                                        hidden))
+                      (setq code-review-status-mr-section-open nil
+                            magit-section-visibility-cache nil)
+                      (magit-refresh-buffer)
+                      (should (oref (magit-get-section
+                                     '((code-review-mrs) (status)))
+                                    hidden))
+                      (magit-section-show
+                       (magit-get-section '((code-review-mrs) (status))))
                       (let (visited)
                         (cl-letf (((symbol-function 'code-review-open-mr)
                                    (lambda (&optional iid) (setq visited iid))))

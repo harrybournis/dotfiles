@@ -23,8 +23,10 @@
 ;; - A Magit status section with the most recently updated open merge
 ;;   requests.  The list is fetched in the background and reused for
 ;;   `code-review-status-mr-cache-ttl' seconds, so status refresh does
-;;   not wait on the forge.  Set `code-review-status-insert-mrs' to nil
-;;   to leave the status buffer unchanged.
+;;   not wait on the forge.  The section starts collapsed; set
+;;   `code-review-status-mr-section-open' to expand it.  Set
+;;   `code-review-status-insert-mrs' to nil to leave the status buffer
+;;   unchanged.
 
 ;;; Code:
 
@@ -109,6 +111,15 @@ Applied by `code-review-insert-recent-mrs', which
 A stale list stays on screen while a new one is fetched in the background.
 Status refresh never waits on the forge."
   :type 'natnum
+  :group 'code-review)
+
+(defcustom code-review-status-mr-section-open nil
+  "Whether the Magit status merge-request section starts expanded.
+When nil, the section starts collapsed and shows only its heading.
+Opening or collapsing it is remembered across status refreshes until
+that status buffer is killed.  Set `code-review-status-insert-mrs' to
+nil to omit the section."
+  :type 'boolean
   :group 'code-review)
 
 (defcustom code-review-seen-badge "[seen]"
@@ -1514,7 +1525,8 @@ LIMIT is how many were requested.")
 
 (defun code-review--insert-status-mr-note (text face)
   "Insert a merge-request section whose body is TEXT, faced with FACE."
-  (magit-insert-section (code-review-mrs)
+  (magit-insert-section (code-review-mrs nil
+                                         (not code-review-status-mr-section-open))
     (magit-insert-heading (code-review--status-mr-heading))
     (insert (propertize (concat text "\n") 'font-lock-face face))
     (insert ?\n)))
@@ -1533,7 +1545,8 @@ LIMIT is how many were requested.")
     ('mrs
      (let ((mrs (seq-take (or data '()) code-review-status-mr-count)))
        (when mrs
-         (magit-insert-section (code-review-mrs)
+         (magit-insert-section (code-review-mrs nil
+                                                (not code-review-status-mr-section-open))
            (magit-insert-heading (length mrs) (code-review--status-mr-heading mrs))
            (dolist (mr mrs)
              (magit-insert-section (code-review-mr (code-review-mr-id mr))
@@ -1596,7 +1609,8 @@ rows are inserted immediately, and a new list is fetched afterwards.
 With no cache yet, a \"Loading...\" line is inserted until the fetch
 finishes.  RET on a request opens it with `code-review-open-mr'.
 `C-c C-o' opens that request in a browser.
-Does nothing when `code-review-status-insert-mrs' is nil."
+The section starts collapsed unless `code-review-status-mr-section-open'
+is non-nil.  Does nothing when `code-review-status-insert-mrs' is nil."
   (when (and code-review-status-insert-mrs
              (natnump code-review-status-mr-count)
              (> code-review-status-mr-count 0)
@@ -1675,7 +1689,8 @@ Place it immediately before untracked files."
   immediately before untracked files.  That section lists the last
   `code-review-status-mr-count' open merge requests without blocking
   status refresh, and reuses the list for
-  `code-review-status-mr-cache-ttl' seconds.  Set
+  `code-review-status-mr-cache-ttl' seconds.  It starts collapsed;
+  set `code-review-status-mr-section-open' to expand it.  Set
   `code-review-status-insert-mrs' to nil to disable it."
   (setq code-review--status-mrs-hook t)
   (if (featurep 'magit-status)
