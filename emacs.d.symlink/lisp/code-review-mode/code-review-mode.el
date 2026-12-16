@@ -506,11 +506,41 @@ returns to it, so the kill does not run inside `save-current-buffer'."
         (when-let* ((sec (code-review--target-section)))
           (list sec)))))
 
+(defun code-review--mark-seen (section)
+  "Mark SECTION as seen, collapse it, and decorate its heading."
+  (cl-pushnew (code-review-section-key section)
+              (code-review-state-seen code-review--state)
+              :test #'equal)
+  (magit-section-hide section)
+  (code-review--apply-seen-overlay section))
+
+(defun code-review--section-within-p (section ancestor)
+  "Return non-nil if SECTION is ANCESTOR or nested under it."
+  (while (and section (not (eq section ancestor)))
+    (setq section (oref section parent)))
+  (eq section ancestor))
+
+(defun code-review--maybe-mark-file-seen (hunk)
+  "If HUNK was the last unseen hunk of its file, mark that file seen.
+Return the file section when it is newly marked, otherwise nil."
+  (when (code-review--hunk-section-p hunk)
+    (let ((file (oref hunk parent)))
+      (when (and (code-review--diff-file-section-p file)
+                 (not (code-review--section-seen-p file))
+                 (seq-every-p #'code-review--section-seen-p
+                              (seq-filter #'code-review--hunk-section-p
+                                          (oref file children))))
+        (code-review--mark-seen file)
+        file))))
+
 (defun code-review-toggle-seen ()
   "Toggle the \"seen\" state of the file or hunk section(s) at point.
 Marking a section as seen collapses it and prevents bulk-expand commands
-from expanding it until explicitly opened or unmarked.  After marking,
-move to the next hunk, or to the next file when a file was marked."
+from expanding it until explicitly opened or unmarked.  Marking the last
+unseen hunk of a file also marks that file as seen.  After marking,
+move to the next hunk, or to the next file when a file was marked.
+A file collapsed by its last hunk is skipped when the next hunk would
+land inside it."
   (interactive)
   (unless code-review--state
     (setq code-review--state (code-review-state--create)))
@@ -521,24 +551,33 @@ move to the next hunk, or to the next file when a file was marked."
            (mark-seen (not all-seen))
            (last (car (seq-sort (lambda (a b) (> (oref a end) (oref b end)))
                                 sections)))
-           (next (and mark-seen (code-review--next-review-section last))))
+           (next (and mark-seen (code-review--next-review-section last)))
+           completed-files)
       (dolist (sec sections)
         (let ((key (code-review-section-key sec)))
           (if mark-seen
-              (progn
-                (cl-pushnew key (code-review-state-seen code-review--state)
-                            :test #'equal)
-                (magit-section-hide sec)
-                (code-review--apply-seen-overlay sec))
+              (code-review--mark-seen sec)
             (setf (code-review-state-seen code-review--state)
                   (cl-delete key (code-review-state-seen code-review--state)
                              :test #'equal))
             (code-review--clear-seen-overlays sec)
             (magit-section-show sec))))
+      (when mark-seen
+        (dolist (sec sections)
+          (when-let* ((file (code-review--maybe-mark-file-seen sec)))
+            (cl-pushnew file completed-files))))
       (when (use-region-p)
         (deactivate-mark))
       (when mark-seen
-        (magit-section-goto (or next last)))
+        (let ((dest (or next last))
+              file)
+          (while (setq file
+                       (seq-find (lambda (parent)
+                                   (and (not (eq dest parent))
+                                        (code-review--section-within-p dest parent)))
+                                 completed-files))
+            (setq dest (or (code-review--next-review-section dest) file)))
+          (magit-section-goto dest)))
       (code-review--persist-state)
       (code-review--sync-companion-buffer))))
 

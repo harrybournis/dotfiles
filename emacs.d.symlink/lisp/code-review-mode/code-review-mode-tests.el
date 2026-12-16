@@ -140,6 +140,32 @@ index 3333333..4444444 100644
        (code-review-toggle-seen)
        (should-not (code-review--section-seen-p alpha))))))
 
+(ert-deftest code-review-test-last-unseen-hunk-marks-file ()
+  "Marking the last unseen hunk of a file also marks that file seen."
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((alpha (car (code-review-test--find-file-sections)))
+            (hunks (code-review-test--find-hunk-sections alpha))
+            (h1 (nth 0 hunks))
+            (h2 (nth 1 hunks)))
+       (goto-char (oref h2 start))
+       (code-review-toggle-seen)
+       (should (code-review--section-seen-p h2))
+       (should-not (code-review--section-seen-p alpha))
+       (should-not (oref alpha hidden))
+       ;; The earlier hunk is the last unseen one, so the file collapses
+       ;; and point moves past that file instead of onto the seen hunk.
+       (goto-char (oref h1 start))
+       (code-review-toggle-seen)
+       (should (code-review--section-seen-p h1))
+       (should (code-review--section-seen-p alpha))
+       (should (oref alpha hidden))
+       (let ((beta (nth 1 (code-review-test--find-file-sections))))
+         (should (= (point)
+                    (oref (car (code-review-test--find-hunk-sections beta))
+                          start))))))))
+
 (ert-deftest code-review-test-toggle-seen-hunk-stays-collapsed ()
   (code-review-test--with-washed-buffer
    code-review-test--sample-diff
@@ -183,23 +209,31 @@ index 3333333..4444444 100644
             (h1 (nth 0 hunks))
             (h2 (nth 1 hunks))
             (beta-hunk (car (code-review-test--find-hunk-sections beta))))
-       ;; Next hunk in the same file
+       ;; Next hunk in the same file.  The file stays unseen.
        (goto-char (oref h1 start))
        (code-review-toggle-seen)
        (should (= (point) (oref h2 start)))
-       ;; Next hunk is in the following file
+       (should-not (code-review--section-seen-p alpha))
+       ;; Last unseen hunk marks the file and moves to the next file's hunk
        (code-review-toggle-seen)
+       (should (code-review--section-seen-p alpha))
+       (should (oref alpha hidden))
        (should (= (point) (oref beta-hunk start)))
-       ;; Last hunk: stay on its heading
+       ;; Only hunk of the last file: mark the file and stay on its heading
        (code-review-toggle-seen)
        (should (code-review--section-seen-p beta-hunk))
-       (should (= (point) (oref beta-hunk start)))
+       (should (code-review--section-seen-p beta))
+       (should (oref beta hidden))
+       (should (= (point) (oref beta start)))
        ;; Clearing seen does not move
        (code-review-toggle-seen)
-       (should-not (code-review--section-seen-p beta-hunk))
-       (should (= (point) (oref beta-hunk start)))
-       ;; Marking a file moves to the next file
+       (should-not (code-review--section-seen-p beta))
+       (should (= (point) (oref beta start)))
+       ;; Alpha was marked when its last hunk was seen.  Unmark, then
+       ;; marking the file moves to the next file.
        (goto-char (oref alpha start))
+       (code-review-toggle-seen)
+       (should-not (code-review--section-seen-p alpha))
        (code-review-toggle-seen)
        (should (= (point) (oref beta start)))
        ;; Last file: stay on it
