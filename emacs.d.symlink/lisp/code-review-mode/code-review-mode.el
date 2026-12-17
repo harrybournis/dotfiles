@@ -27,6 +27,8 @@
 ;;   `code-review-status-mr-section-open' to expand it.  Set
 ;;   `code-review-status-insert-mrs' to nil to leave the status buffer
 ;;   unchanged.
+;; - A toggleable directory tree of the files in the diff (`T`).
+;;   Choosing a file moves point to that file in this buffer.
 
 ;;; Code:
 
@@ -43,6 +45,10 @@
 (require 'code-review-forge-gitlab)
 (require 'code-review-forge-github)
 (require 'code-review-comments)
+(require 'code-review-changes)
+
+(declare-function code-review-changes--refresh-live "code-review-changes" ())
+(declare-function code-review-changes--kill "code-review-changes" (review))
 
 ;;; Customization & Faces
 
@@ -579,7 +585,9 @@ land inside it."
             (setq dest (or (code-review--next-review-section dest) file)))
           (magit-section-goto dest)))
       (code-review--persist-state)
-      (code-review--sync-companion-buffer))))
+      (code-review--sync-companion-buffer)
+      (unless code-review--pinned-buffer-p
+        (code-review-changes--refresh-live)))))
 
 (defun code-review-toggle-line-numbers ()
   "Toggle display of old/new source file line numbers in diff hunks."
@@ -991,10 +999,11 @@ Does not select the frame."
     (code-review--update-pinned-view)))
 
 (defun code-review--on-kill-buffer ()
-  "Persist review state and close an extra pinned view."
+  "Persist review state and close extra pinned and changes-tree views."
   (code-review--persist-state)
   (unless code-review--pinned-buffer-p
-    (code-review--close-pinned-view)))
+    (code-review--close-pinned-view)
+    (code-review-changes--kill (current-buffer))))
 
 (defun code-review-set-pinned-display (display)
   "Set the extra view for pinned files and hunks.
@@ -1182,6 +1191,7 @@ When called from the companion buffer, set the source buffer's display."
   "K" #'code-review-move-file-up
   "J" #'code-review-move-file-down
   "R" #'code-review-reset-state
+  "T" #'code-review-toggle-changes-tree
   "] c" #'code-review-next-comment
   "[ c" #'code-review-previous-comment
   "] t" #'code-review-next-comment-thread
@@ -1315,7 +1325,9 @@ target, and file filter."
      code-review--show-comments
      code-review--show-resolved-comments)
     (setq code-review--comment-wrap-width (code-review-comments--wrap-columns))
-    (code-review--update-pinned-view)))
+    (code-review--update-pinned-view)
+    (unless code-review--pinned-buffer-p
+      (code-review-changes--refresh-live))))
 
 (defun code-review--setup-buffer (kind target args files &optional locked mr)
   "Create or refresh a `code-review-mode' buffer for KIND and TARGET.
@@ -1782,6 +1794,7 @@ Place it immediately before untracked files."
       "K"  #'code-review-move-file-up
       "J"  #'code-review-move-file-down
       "R"  #'code-review-reset-state
+      "T"  #'code-review-toggle-changes-tree
       "c"  nil
       "ct" #'code-review-toggle-comments
       "cR" #'code-review-toggle-resolved-comments

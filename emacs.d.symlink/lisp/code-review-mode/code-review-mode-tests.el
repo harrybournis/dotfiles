@@ -2272,5 +2272,157 @@ Return (PROGRAM ARGS DIRECTORY INPUT)."
                 (when (buffer-live-p buf) (kill-buffer buf))))))
       (delete-directory dir t))))
 
+;;; Changes tree
+
+(defconst code-review-test--nested-diff
+  "diff --git src/b.el src/b.el
+index 1111111..2222222 100644
+--- src/b.el
++++ src/b.el
+@@ -1 +1 @@
+-b
++B
+diff --git README.md README.md
+index 1111111..2222222 100644
+--- README.md
++++ README.md
+@@ -1 +1 @@
+-r
++R
+diff --git src/a.el src/a.el
+index 1111111..2222222 100644
+--- src/a.el
++++ src/a.el
+@@ -1 +1 @@
+-a
++A
+diff --git src/lib/c.el src/lib/c.el
+index 1111111..2222222 100644
+--- src/lib/c.el
++++ src/lib/c.el
+@@ -1 +1 @@
+-c
++C
+"
+  "Nested diff used to check changes-tree directory order.")
+
+(defun code-review-test--changes-lines ()
+  "Return the current review's changes-tree lines."
+  (let ((tree (code-review-changes--ensure (current-buffer))))
+    (with-current-buffer tree
+      (code-review-changes-refresh)
+      (split-string (buffer-substring-no-properties (point-min) (point-max))
+                    "\n" t))))
+
+(ert-deftest code-review-test-changes-tree-directory-order ()
+  (code-review-test--with-washed-buffer
+   code-review-test--nested-diff
+   (lambda ()
+     (should (equal (code-review-test--changes-lines)
+                    '("src/"
+                      "  lib/"
+                      "    M c.el"
+                      "  M a.el"
+                      "  M b.el"
+                      "M README.md"))))))
+
+(ert-deftest code-review-test-changes-tree-jump-keeps-the-diff ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((review (current-buffer))
+            (beta (nth 1 (code-review-test--find-file-sections)))
+            (before (buffer-string))
+            (tree (code-review-changes--ensure review)))
+       (with-current-buffer tree
+         (code-review-changes-refresh)
+         (code-review-changes--jump "beta.txt" nil)
+         (should (equal code-review-changes--current-path "beta.txt")))
+       (should (equal (buffer-string) before))
+       (should (string-match-p "line2-modified" before))
+       (let ((win (get-buffer-window review t)))
+         (should win)
+         (should (= (window-point win) (oref beta start)))
+         (should (= (window-start win) (oref beta start))))))))
+
+(ert-deftest code-review-test-changes-tree-jump-leaves-seen-collapsed ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((review (current-buffer))
+            (beta (nth 1 (code-review-test--find-file-sections)))
+            (tree (code-review-changes--ensure review)))
+       (goto-char (oref beta start))
+       (code-review-toggle-seen)
+       (should (oref beta hidden))
+       (with-current-buffer tree
+         (code-review-changes-refresh)
+         (goto-char (point-min))
+         (should (search-forward "beta.txt" nil t))
+         (should (eq (get-text-property (1- (point)) 'face)
+                     'code-review-seen-heading))
+         (code-review-changes--jump "beta.txt" nil))
+       (should (oref beta hidden))
+       (let ((win (get-buffer-window review t)))
+         (should win)
+         (should (= (window-point win) (oref beta start))))))))
+
+(ert-deftest code-review-test-changes-tree-updates-seen-face ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((review (current-buffer))
+            (beta (nth 1 (code-review-test--find-file-sections)))
+            (tree (code-review-changes--ensure review)))
+       (with-current-buffer tree
+         (code-review-changes-refresh))
+       (goto-char (oref beta start))
+       (code-review-toggle-seen)
+       (with-current-buffer tree
+         (goto-char (point-min))
+         (should (search-forward "beta.txt" nil t))
+         (should (eq (get-text-property (1- (point)) 'face)
+                     'code-review-seen-heading)))))))
+
+(ert-deftest code-review-test-changes-tree-remembers-collapsed-directories ()
+  (code-review-test--with-washed-buffer
+   code-review-test--nested-diff
+   (lambda ()
+     (let ((review (current-buffer))
+           (tree (code-review-changes--ensure (current-buffer))))
+       (with-current-buffer tree
+         (code-review-changes-refresh)
+         (magit-section-hide (code-review-changes--find
+                              "src" 'code-review-changes-dir)))
+       (let ((code-review--reuse-cache t))
+         (with-current-buffer review
+           (magit-refresh-buffer)))
+       (with-current-buffer tree
+         (should (oref (code-review-changes--find
+                        "src" 'code-review-changes-dir)
+                       hidden))
+         (should-not (oref (code-review-changes--find
+                            "src/lib" 'code-review-changes-dir)
+                           hidden)))))))
+
+(ert-deftest code-review-test-changes-tree-toggle ()
+  (code-review-test--with-washed-buffer
+   code-review-test--sample-diff
+   (lambda ()
+     (let* ((review (current-buffer))
+            (win (display-buffer review)))
+       (select-window win)
+       (code-review-toggle-changes-tree)
+       (let ((tree (buffer-local-value 'code-review--changes-tree-buffer review)))
+         (should (buffer-live-p tree))
+         (should (get-buffer-window tree t))
+         (with-current-buffer tree
+           (should (derived-mode-p 'code-review-changes-mode))
+           (should (string-match-p "alpha.txt" (buffer-string)))
+           (should (string-match-p "beta.txt" (buffer-string))))
+         (code-review-toggle-changes-tree)
+         (should-not (get-buffer-window tree t))
+         (should (buffer-live-p tree)))))))
+
 (provide 'code-review-mode-tests)
 ;;; code-review-mode-tests.el ends here
