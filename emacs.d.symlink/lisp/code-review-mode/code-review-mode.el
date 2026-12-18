@@ -36,6 +36,7 @@
 (require 'eieio)
 (require 'seq)
 (require 'subr-x)
+(require 'bookmark)
 (require 'magit)
 (require 'magit-diff)
 (require 'magit-section)
@@ -1229,6 +1230,7 @@ When called from the companion buffer, set the source buffer's display."
           (if (memq code-review-pinned-display '(top buffer frame))
               code-review-pinned-display
             'top)))
+  (setq-local bookmark-make-record-function #'code-review--bookmark-record)
   (add-hook 'kill-buffer-hook #'code-review--on-kill-buffer nil t)
   (add-hook 'window-configuration-change-hook
             #'code-review--pinned-on-window-change nil t))
@@ -1490,26 +1492,135 @@ it.  Opening the same request again refreshes its buffer."
                                   (if github-p "Review PR: " "Review MR: ")
                                   candidates nil t)))
                     (cdr (assoc choice candidates))))))
-           (mr (code-review-forge-get-mr-sync provider chosen-iid dir))
-           (base (code-review-mr-base-sha mr))
-           (head (code-review-mr-head-sha mr))
-           (range (if (and base head)
-                      (format "%s..%s" base head)
-                    (format "%s...%s"
-                            (code-review-mr-target-branch mr)
-                            (code-review-mr-source-branch mr)))))
-      (when (and base head
-                 (or (not (magit-rev-verify base))
-                     (not (magit-rev-verify head))))
-        (if (yes-or-no-p (format "%s commits are not present locally. Run `git fetch'? "
-                                 (if github-p "PR" "MR")))
-            (magit-call-git "fetch")
-          (user-error "Cannot diff %s without fetching its commits"
-                      (code-review-mr-label mr))))
-      (let ((buf (code-review--setup-buffer 'range range nil nil t mr)))
-        (with-current-buffer buf
-          (code-review-fetch-comments))
-        buf))))
+           (mr (code-review-forge-get-mr-sync provider chosen-iid dir)))
+      (code-review--open-mr-buffer mr))))
+
+(defun code-review--open-mr-buffer (mr)
+  "Open MR in a locked review buffer and fetch its comments.
+MR's commits must be reachable from the current repository.  When they
+are missing, offer to run `git fetch'."
+  (let* ((github-p (eq (code-review-mr-provider mr) 'github))
+         (base (code-review-mr-base-sha mr))
+         (head (code-review-mr-head-sha mr))
+         (range (if (and base head)
+                    (format "%s..%s" base head)
+                  (format "%s...%s"
+                          (code-review-mr-target-branch mr)
+                          (code-review-mr-source-branch mr)))))
+    (when (and base head
+               (or (not (magit-rev-verify base))
+                   (not (magit-rev-verify head))))
+      (if (yes-or-no-p (format "%s commits are not present locally. Run `git fetch'? "
+                               (if github-p "PR" "MR")))
+          (magit-call-git "fetch")
+        (user-error "Cannot diff %s without fetching its commits"
+                    (code-review-mr-label mr))))
+    (let ((buf (code-review--setup-buffer 'range range nil nil t mr)))
+      (with-current-buffer buf
+        (code-review-fetch-comments))
+      buf)))
+
+;;; Bookmarks
+
+(defun code-review--bookmark-name ()
+  "Return a default bookmark name for the current review."
+  (cond
+   (code-review--mr
+    (format "code-review(%s)" (code-review-mr-label code-review--mr)))
+   ((eq code-review--kind 'commit)
+    (format "code-review(%s)" code-review--target))
+   (t
+    (format "code-review(%s)" code-review--target))))
+
+(defun code-review--bookmark-record ()
+  "Return a bookmark record that reopens this code review.
+A pinned companion records its source review.  A merge request is
+recorded by provider and id; a commit or range is recorded by its
+target.  Point is stored the same way as an ordinary bookmark."
+  (let ((source (if (and code-review--pinned-buffer-p
+                         (buffer-live-p code-review--source-buffer))
+                    code-review--source-buffer
+                  (current-buffer))))
+    (with-current-buffer source
+      (unless (and (memq code-review--kind '(commit range))
+                   code-review--target)
+        (user-error "This code review buffer has no target"))
+      (let ((top (magit-toplevel)))
+        (unless top
+          (user-error "Code review buffer is not in a Git repository"))
+        (let ((record (cons (code-review--bookmark-name)
+                            (bookmark-make-record-default 'no-file))))
+          (bookmark-prop-set record 'handler #'code-review--bookmark-handler)
+          (bookmark-prop-set record 'filename (abbreviate-file-name top))
+          (bookmark-prop-set record 'code-review-kind code-review--kind)
+          (bookmark-prop-set record 'code-review-target code-review--target)
+          (bookmark-prop-set record 'code-review-args magit-buffer-diff-args)
+          (bookmark-prop-set record 'code-review-files magit-buffer-diff-files)
+          (when code-review--mr
+            (bookmark-prop-set record 'code-review-mr-id
+                               (code-review-mr-id code-review--mr))
+            (bookmark-prop-set record 'code-review-mr-provider
+                               (code-review-mr-provider code-review--mr)))
+          record)))))
+
+(defun code-review--bookmark-goto (bookmark)
+  "Move point in the current buffer to the position stored in BOOKMARK."
+  (let ((place (bookmark-get-position bookmark))
+        (forward-str (bookmark-get-front-context-string bookmark))
+        (behind-str (bookmark-get-rear-context-string bookmark)))
+    (when place
+      (goto-char (min (max place (point-min)) (point-max))))
+    (when (and (stringp forward-str)
+               (not (string-empty-p forward-str))
+               (search-forward forward-str nil t))
+      (goto-char (match-beginning 0)))
+    (when (and (stringp behind-str)
+               (not (string-empty-p behind-str))
+               (search-backward behind-str nil t))
+      (goto-char (match-end 0)))))
+
+;;;###autoload
+(defun code-review--bookmark-handler (bookmark)
+  "Recreate the code review stored in BOOKMARK.
+Leaves the review buffer current, as `bookmark-jump' requires.
+A missing repository signals `bookmark-error-no-filename' so Emacs
+can offer to relocate the bookmark."
+  (let* ((file (bookmark-get-filename bookmark))
+         (dir (and (stringp file)
+                   (file-name-as-directory (expand-file-name file)))))
+    (unless (and dir (file-directory-p dir))
+      (signal 'bookmark-error-no-filename (list 'file-error file)))
+    (let* ((default-directory dir)
+           (magit-display-buffer-function #'identity)
+           (magit-display-buffer-noselect t)
+           (mr-id (bookmark-prop-get bookmark 'code-review-mr-id))
+           (buf
+            (if mr-id
+                (code-review--open-mr-buffer
+                 (code-review-forge-get-mr-sync
+                  (or (bookmark-prop-get bookmark 'code-review-mr-provider)
+                      (code-review-forge-detect-provider dir))
+                  mr-id
+                  dir))
+              (let ((kind (bookmark-prop-get bookmark 'code-review-kind))
+                    (target (bookmark-prop-get bookmark 'code-review-target))
+                    (args (bookmark-prop-get bookmark 'code-review-args))
+                    (files (bookmark-prop-get bookmark 'code-review-files)))
+                (pcase kind
+                  ('commit
+                   (unless (magit-commit-oid target t)
+                     (user-error "%s cannot be dereferenced as a commit" target))
+                   (code-review--setup-buffer 'commit target args files))
+                  ('range
+                   (unless (stringp target)
+                     (user-error "Bookmark has no code review target"))
+                   (code-review--setup-buffer 'range target args files))
+                  (_ (user-error "Bookmark has no code review target")))))))
+      (set-buffer buf)
+      (code-review--bookmark-goto bookmark)
+      nil)))
+
+(put 'code-review--bookmark-handler 'bookmark-handler-type "Code-Review")
 
 ;;; Magit Status: Recent Merge Requests
 
